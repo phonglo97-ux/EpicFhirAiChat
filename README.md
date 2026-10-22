@@ -1,143 +1,5150 @@
-> This is a developer sandbox proof-of-concept. Do not use it with production PHI without adding your organization's security, consent, logging, data-retention, HIPAA/BAA, and EHR app-review requirements.
+
+  CREATE OR REPLACE EDITIONABLE PROCEDURE "NUCDBA"."ATMOS_SP_SENDALNTOAP" (V_PROCESS IN VARCHAR2, V_METHOD IN VARCHAR2,
+                        V_ELEMENT IN VARCHAR2, V_USERNAME IN VARCHAR2,
+              V_USER_SESSION_ID IN VARCHAR2, V_ORACLE_USER_NAME IN VARCHAR2,V_RETURN_ERROR OUT NUMBER)
+/*****************************************************************************
+   NAME:       ATMOS_SP_SENDALNToAPII
+   PURPOSE:
+
+   REVISIONS:
+   Ver        Date        Author           Description
+   ---------  ----------  ---------------  ------------------------------------
+   1.0        8/4/2009    Tammy N Cosby    1. Created this stored procedure.
+   2.0       10/19/2010   Tammy N Cosby    Changed  source name to add shortname of LE
+   3.0       10/19/2010   Tammy N Cosby    Not to send Atmos Custom with $0 amount invoices
+   4.0       4/14/2011    Toby Marks       Enumerated inserted columns  on all inserts into atap_invoices
+   5.0       5/17/2011    Tammy N Cosby    Reverse statement due date and statement invoice date (ATS-672)
+   6.0       5/31/2011    Tammy N Cosby    Add vaildation to check Aligne payment method against Oracle payment method
+   6.1       2/21/2014    Justin Leger     Changed 'INSERT VALID STATEMENT RECORDS' to SUM all charges for a stetement
+                                           before inserting into the 'ATMOS_AP_STAGE' table.
+   6.2       2/21/2014    Justin Leger     Changed validation check to ABS value of V_DTL_AMOUNT.
+   6.3       5/1/2016     Wincy Thorpe     Add validation to check the charge prod date is within the dates of the points to prevent duplicates when the point changes names.
+   NOTES:
+******************************************************************************/
+   IS
+
+   V_HEADER_ROWCOUNT INT := 0;
+   V_DETAIL_ROWCOUNT INT := 0;
+   V_VENDOR NUMBER := 0;
+   V_DTL_AMOUNT NUMBER := 0;
+   V_ERROR_COUNTER NUMBER := 0;
+   V_AP_ERROR_CHECK NUMBER := 0;
+   V_VENDOR_ERROR NUMBER := 0;
+   V_AP_ACCOUNT NUMBER := 0;
+   V_NO_LE NUMBER := 0;
+   V_LE_DIVISION NUMBER :=0;
+   V_USER_LE_DIVISION NUMBER :=0;
+   V_USER_SECURITY_CHK NUMBER :=0;
+   V_LE_OPEN NUMBER :=0;
+   V_ORCL_OPEN NUMBER :=0;
+   V_HDR_CHK NUMBER :=0;
+   V_DUPS NUMBER := 0;
+   V_DUPS2 NUMBER :=0;
+   V_DUP_ESN NUMBER :=0;
+   V_DUPBATCH_ROWCOUNT NUMBER :=0;
+   V_ORGPPABATCH_ROWCOUNT NUMBER :=0;
+   V_REVISPPABATCH_ROWCOUNT NUMBER :=0;
+   V_REVERPPABATCH_ROWCOUNT NUMBER :=0;
+   V_INVALID_CHK NUMBER := 0;
+   V_ORG_AMOUNT NUMBER := 0;
+   V_REVIS_AMOUNT NUMBER := 0;
+   V_REVER_AMOUNT NUMBER := 0;
+   V_ORG_MMBTU NUMBER := 0;
+   V_REVIS_MMBTU NUMBER :=0;
+   V_REVER_MMBTU NUMBER :=0;
+   V_ORG_DESC VARCHAR2(70);
+   V_REVIS_DESC VARCHAR2(70);
+   V_REVER_DESC VARCHAR2(70);
+   V_ERROR_RECORDS NUMBER :=0;
+   V_ORACLE_STEP_II_ROWCOUNT NUMBER := 0;
+   V_ORACLE_STEP_ROWCOUNT NUMBER :=0;
+   V_HEADER_LOOP_CHECK NUMBER :=0;
+   V_ASPUSER_ID NUMBER :=0;
+   V_SERVLET_RESP VARCHAR2(32767);
+   V_SELL_CHECK NUMBER :=0;
+   V_SP_CHK NUMBER :=0;
+   V_VENDOR_PM NUMBER :=0;
+
+   CURSOR VENDORCURSOR IS
+       SELECT DISTINCT VENDOR_ID,
+            VENDOR_SITE_CODE,
+      SUPPLIER_INVOICE,
+            STMTIDENTIFIER,
+            STATEMENT_ID,
+        COUNTERPARTY,
+            LEGAL_ENTITY,
+        PAYMENT_METHOD
+       FROM ATMOS_AP_HEADER_TEMP;
+
+   CURSOR HEADERCURSOR IS
+       SELECT VENDOR_ID,
+              STMTIDENTIFIER,
+              STATEMENT_ID,
+              INVOICE_DATE,
+              ACCOUNTINGPERIOD ,
+              VENDOR_SITE_CODE,
+              STATEMENT_TOTAL,
+              PAYMENT_METHOD,
+              LEGAL_ENTITY,
+              PAYMENT_DATE,
+              COUNTERPARTY,
+              SUPPLIER_INVOICE
+      FROM ATMOS_AP_HEADER_TEMP;
+
+   CURSOR DTLHEADERCURSOR IS
+       SELECT STMTIDENTIFIER,
+      SUPPLIER_INVOICE,
+   STATEMENT_ID,
+      LEGAL_ENTITY,
+            DR_COMPANY,
+            DR_COST_COMPANY,
+            DR_ACCOUNT,
+            DR_SUB_ACCOUNT,
+            DR_SERVICE_AREA,
+            DR_FUTURE,
+      CHARGEID,
+      'AP' GLTYPE
+       FROM ATMOS_AP_DETAIL_TEMP
+
+    UNION ALL
+
+     SELECT STMTIDENTIFIER,
+      SUPPLIER_INVOICE,
+   STATEMENT_ID,
+      LEGAL_ENTITY,
+            DEB_COMPANY DR_COMPANY,
+            DEB_COST_COMPANY DR_COST_COMPANY,
+            DEB_ACCOUNT DR_ACCOUNT,
+            DEB_SUB_ACCOUNT DR_SUB_ACCOUNT,
+            DEB_SERVICE_AREA DR_SERVICE_AREA,
+            DEB_FUTURE DR_FUTURE,
+      CHARGEID,
+   'DEBIT' GLTYPE
+       FROM ATMOS_AP_DETAIL_TEMP
+
+    UNION ALL
+
+    SELECT STMTIDENTIFIER,
+      SUPPLIER_INVOICE,
+   STATEMENT_ID,
+      LEGAL_ENTITY,
+            CRED_COMPANY DR_COMPANY,
+            CRED_COST_COMPANY DR_COST_COMPANY,
+            CRED_ACCOUNT DR_ACCOUNT,
+            CRED_SUB_ACCOUNT DR_SUB_ACCOUNT,
+            CRED_SERVICE_AREA DR_SERVICE_AREA,
+            CRED_FUTURE DR_FUTURE,
+      CHARGEID,
+   'CREDIT' GLTYPE
+       FROM ATMOS_AP_DETAIL_TEMP;
+
+    CURSOR DUPBATCH IS
+       SELECT SUPPLIER_INVOICE,
+       VENDOR_ID
+    --STMTIDENTIFIER,
+    --STATEMENT_ID
+    FROM ATMOS_AP_HEADER_TEMP
+    GROUP BY SUPPLIER_INVOICE,VENDOR_ID
+    HAVING COUNT(SUPPLIER_INVOICE) > 1;
+
+   CURSOR PPABATCH IS
+   SELECT DISTINCT RELATEDCHARGEID,
+            DESCRIPTION,
+       STMTIDENTIFIER,
+       STATEMENT_ID,
+       SUPPLIER_INVOICE,
+       LEGAL_ENTITY
+   FROM ATMOS_AP_DETAIL_STAGE
+   WHERE RELATEDCHARGEID IS NOT NULL;
 
 
-## Architecture
+   CURSOR DTL_POSTEDDATE IS
+       SELECT STATEMENT_ID,
+              AMOUNT
+       FROM ATMOS_AP_DETAIL_STAGE;
 
-```text
-Browser chat UI
-   |
-ASP.NET Core Minimal API (.NET 8)
-   |-- SMART OAuth endpoints: /smart/login, /smart/launch, /smart/callback
-   |-- SmartAuthService: discovers authorize/token URLs, creates state + PKCE, exchanges code for token
-   |-- EpicFhirClient: reads Patient, Encounter, Observation, Condition, MedicationRequest, AllergyIntolerance with bearer token
-   |-- PatientDataScrubber: keeps clinically useful fields and removes/minimizes raw identifiers
-   |-- PatientContextStore: in-memory cache by patient id
-   |-- OpenAiChatService: sends scrubbed patient context + question to ChatGPT
-   |
-Epic FHIR R4 Sandbox + OpenAI API
-```
+   BEGIN
 
-## Prerequisites
+       INSERT INTO ATMOS_REPORT_PARAM_LOG (SPNAME, PARM1, PARM2, PARM3, PARM4, PARM5, PARM6, SESSION_ID)
+        VALUES (
+        'ATMOS_SP_SENDALNTOAP',
+        'V_PROCESS:' || V_PROCESS, 
+        'V_METHOD:' || V_METHOD, 
+        'V_ELEMENT:' || V_ELEMENT, 
+        'V_USERNAME:' || V_USERNAME, 
+        'V_USER_SESSION_ID:' || V_USER_SESSION_ID, 
+        'V_ORACLE_USER_NAME:' || V_ORACLE_USER_NAME, 
+        'B6FB8A5249016410E0539B0E070A58BD');      
 
-- .NET 8 SDK
-- An OpenAI API key
-- An Epic sandbox SMART on FHIR app registration
-  --If you don't know how to  register an application with the Epic sandbox, google it.  You'll need to do this in order to get a ClientID and ClientSecret (needed for access tokens in order to access the FHIR endpoints
+   -------------------------------------------------------
+   --GET ASPUSER NUMBER FOR PERSON RUNNING THE INTERFACE--
+   -------------------------------------------------------
+   /*SELECT U.ASPUSER_ID
+   INTO V_ASPUSER_ID
+   FROM USERS U
+   WHERE U.USER_CODE = V_USERNAME;*/
+  ---------------------------------------------------------
+  --PROCESS IS PERFORMED BY DIVISION
+  ---------------------------------------------------------
+    IF V_METHOD = 'D' THEN
 
-## Epic app registration values
+        DELETE
+    FROM ATMOS_AP_ERRORS AAE
+    WHERE (AAE.LEGAL_ENTITY IN (SELECT DISTINCT BA.SHORTNAME
+                    FROM GROUPNAME GN,
+                             GROUPMEMBER GM,
+                           BUSINESSASSOCIATE BA
+                   WHERE GROUPDEFINITION_ID = 1103
+                           AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                           AND GM.MEMBEROBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                        AND GN.DISPLAYFLAG = 1
+                        AND GN.SHORTNAME = V_ELEMENT)) OR (AAE.LEGAL_ENTITY IS NULL); --DIVISION
 
-When registering your Epic sandbox app, configure the redirect URI to match your local app URL:
+        --NUMBER OF LEGAL ENTITIES ARE IN THE SELECTED DIVISION
+          SELECT COUNT(DISTINCT BA.SHORTNAME)
+          INTO V_LE_DIVISION
+          FROM GROUPNAME GN,
+               GROUPMEMBER GM,
+               BUSINESSASSOCIATE BA
+          WHERE GROUPDEFINITION_ID = 1103
+                AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                AND GM.MEMBEROBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                AND GN.DISPLAYFLAG = 1
+    AND BA.DISPLAYFLAG = 1
+                AND GN.SHORTNAME = V_ELEMENT; --DIVISION PARAMETER
 
-```text
-https://localhost:5001/smart/callback
-```
+     --NUMBER OF LEGAL ENTITIES THE USER HAS ACCESS TO IN THE SELECTED DIVISION
 
-If your local Kestrel port is different, update both Epic's app registration and `Epic:RedirectUri`.
+--RTC1
+          SELECT COUNT(DISTINCT BA.SHORTNAME)
+          INTO V_USER_LE_DIVISION
+         FROM GROUPNAME GN,
+              GROUPMEMBER GM,
+              BUSINESSASSOCIATE BA,
+              SECUREDOBJECTRIGHT SOR,
+              aspuser U,
 
-## Configuration
+	IDP.CSUSER CU,	           --CRD.CSUSER CU,
+        IDP.CSLOGIN CLOG, 	--CRD.CSLOGIN CLOG,
+	CRD.ALIGNEUSER AU,
+  CRD.USERGROUPUSER UGU
+         WHERE GROUPDEFINITION_ID = 1103
+                AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                AND GM.MEMBEROBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                AND SOR.OWNEROBJECTTYPE = -206
+                AND SOR.SECUREDOBJECTTYPE = -201
+                AND SOR.SECUREDOBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                AND SOR.OWNEROBJECTID =U.ASPUSER_ID
+    AND SOR.PERMISSION = -5002275
+                AND U.ACTIVEFLAG = 1
+       AND BA.DISPLAYFLAG = 1
+                AND GN.SHORTNAME = V_ELEMENT --DIVISION PARAMETER
+       AND CU.EXTERNALID = V_USERNAME --USERNAMR PARAMETER ---***********
+       AND CU.ID = CLOG.CSUSERID
 
-Set secrets with environment variables or user-secrets:
+       AND CLOG.LOGINNAME = AU.LOGINNAME       --AND CLOG.LOGINNAME = U.USERID
+       AND AU.LOGINNAME = U.USERID --new 
 
-```bash
-cd src/EpicFhirPatientChat.Web
+       AND UGU.CSUSER_ID = AU.ALIGNEUSERID	--AND UGU.CSUSER_ID = CLOG.CSUSERID
+       AND UGU.USERGROUP_ID = 1030;--DIVISION PARAMETER
 
-dotnet user-secrets init
+         IF V_LE_DIVISION <> V_USER_LE_DIVISION THEN --COMPARE THE NUMBER OF LEGAL ENTITIES
 
-dotnet user-secrets set "OpenAI:ApiKey" "YOUR_OPENAI_API_KEY"
-dotnet user-secrets set "Epic:ClientId" "YOUR_EPIC_CLIENT_ID"
-dotnet user-secrets set "Epic:RedirectUri" "https://localhost:5001/smart/callback"
+--RTC1
+                   INSERT INTO ATMOS_AP_ERRORS --INSERT THE MISSING LEGAL ENTITY INTO THE ERROR TABLE
+                 SELECT DISTINCT NULL,
+                   V_USER_SESSION_ID,
+                  BA.SHORTNAME,
+                  NULL, --SUPPLIER INVOICE NUMBER
+             NULL, --ALIGNE STMT IDENTIIFIER
+             NULL, --STATEMENT_ID
+                  'USER DOES NOT HAVE ACCESS TO LEGAL ENTITY '||BA.SHORTNAME||' IN DIVISION '||V_ELEMENT,
+             V_PROCESS,
+              SYSDATE
+                   FROM GROUPNAME GN,
+                      GROUPMEMBER GM,
+                    BUSINESSASSOCIATE BA
+                  WHERE GROUPDEFINITION_ID = 1103
+                    AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                    AND GM.MEMBEROBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                    AND GN.SHORTNAME = V_ELEMENT
+     AND BA.DISPLAYFLAG = 1
+                    AND BA.BUSINESSASSOCIATEHEADER_ID NOT IN (SELECT DISTINCT BA.BUSINESSASSOCIATEHEADER_ID
+                      FROM GROUPNAME GN,
+                              GROUPMEMBER GM,
+                              BUSINESSASSOCIATE BA,
+                              SECUREDOBJECTRIGHT SOR,
+                              aspuser U,
 
-# Only if Epic issues your sandbox app a confidential-client secret:
-dotnet user-secrets set "Epic:ClientSecret" "YOUR_EPIC_CLIENT_SECRET"
-```
+			IDP.CSUSER CU,	 --CRD.CSUSER CU,
+                     IDP.CSLOGIN CLOG, 	--CRD.CSLOGIN CLOG,
+     CRD.ALIGNEUSER AU,		     
+      CRD.USERGROUPUSER UGU
+                        WHERE GROUPDEFINITION_ID = 1103
+                                AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                                AND GM.MEMBEROBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                                AND SOR.OWNEROBJECTTYPE = -206
+                                AND SOR.SECUREDOBJECTTYPE = -201
+                                AND SOR.SECUREDOBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                                AND SOR.OWNEROBJECTID =U.ASPUSER_ID
+        AND SOR.PERMISSION = -5002275
+                                AND U.ACTIVEFLAG = 1
+        AND BA.DISPLAYFLAG = 1
+                                AND GN.SHORTNAME = V_ELEMENT --DIVISION PARAMETER
+                    AND CU.EXTERNALID = V_USERNAME --USERNAMR PARAMETER ---***********
+                    AND CU.ID = CLOG.CSUSERID
 
-The default Epic R4 base URL is:
+	           AND CLOG.LOGINNAME = AU.LOGINNAME                    --AND CLOG.LOGINNAME = U.USERID
+		   AND AU.LOGINNAME = U.USERID --new 
 
-```text
-https://fhir.epic.com/interconnect-fhir-oauth/api/FHIR/R4/
-```
+     AND UGU.CSUSER_ID = AU.ALIGNEUSERID	--AND UGU.CSUSER_ID = CLOG.CSUSERID
+     AND UGU.USERGROUP_ID = 1030);
 
-The app tries SMART discovery first:
+      -- DIVISION PARAMETER
 
-1. `{iss}/.well-known/smart-configuration`
-2. `{iss}/metadata`
-3. Explicit `Epic:AuthorizeUrl` and `Epic:TokenUrl`, if configured
+            INSERT INTO ATMOS_AP_GL_AUDIT VALUES
+           (SYSDATE,
+           V_USERNAME,
+           V_PROCESS,
+           V_METHOD,
+           V_ELEMENT,
+           'AP');
 
-## Default scopes
+         V_RETURN_ERROR := 2;
 
-```text
-launch/patient patient/*.read openid fhirUser profile offline_access
-```
+       SendEmail('AP',V_PROCESS,V_METHOD,V_ELEMENT,V_RETURN_ERROR);
 
-You can change these in `appsettings.json` or user-secrets:
+   RETURN;
 
-```bash
-dotnet user-secrets set "Epic:Scopes" "launch/patient patient/Patient.read patient/Encounter.read patient/Observation.read patient/Condition.read patient/MedicationRequest.read patient/AllergyIntolerance.read openid fhirUser profile offline_access"
-```
+       END IF; --IF LE COUNTS DO NOT MATCH
 
-## Run
+          ------------------------------------------------
+          --CHECKS IF LEGAL ENTITIES HAVE OPEN PERIODS
+          INSERT INTO ATMOS_AP_ERRORS
+            SELECT DISTINCT NULL,
+           V_USER_SESSION_ID,
+         BA.SHORTNAME,
+          NULL, --SUPPLIER INVOICE NUMBER
+   NULL, --ALIGNE STMT IDENTIIFIER
+   NULL, --STATEMENT_ID
+           'NO OPEN PERIOD FOR LEGAL ENTITY: '||BA.SHORTNAME||' IN DIVISION '||V_ELEMENT,
+     V_PROCESS,
+           SYSDATE
+           FROM  GROUPNAME GN,
+                    GROUPMEMBER GM,
+                BUSINESSASSOCIATE BA
+          WHERE GROUPDEFINITION_ID = 1103
+                      AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                  AND GN.DISPLAYFLAG = 1
+                  AND GN.SHORTNAME = V_ELEMENT
+                AND GM.MEMBEROBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                AND GM.MEMBEROBJECTID NOT IN (SELECT DISTINCT CPD.ACCOUNTINGCOMPANY
+                FROM CONTROLPERIOD CP,
+                      CONTROLPERIODDEFINITION CPD,
+                      CALENDARPARTDEFINITION CALPD,
+                      CALENDARPART CALP,
+                      CALENDAR CAL
+                WHERE CP.CONTROLPERIODDEFINITION_ID = CPD.CONTROLPERIODDEFINITION_ID
+                        AND CPD.CALENDARPARTDEFINITION_ID = CALPD.CALENDARPARTDEFINITION_ID
+                        AND CP.CALENDARPART_ID = CALP.CALENDARPART_ID
+                        AND CALP.CALENDAR_ID = CAL.CALENDAR_ID
+                        AND CPD.CONTROLPERIODTYPE = '-5002929'
+                        AND CP.STATUS = '-5002926');
 
-```bash
-cd src/EpicFhirPatientChat.Web
-dotnet restore
-dotnet run
-```
+                       V_USER_SECURITY_CHK := SQL%ROWCOUNT;
 
-Open the HTTPS URL shown by Kestrel. For Epic OAuth callbacks, the URL must match `Epic:RedirectUri`.
+            IF V_USER_SECURITY_CHK > 0 THEN --IF LE DOES NOT HAVE OPEN PERIOD IN ALIGNE
 
-## How to use
+           INSERT INTO ATMOS_AP_GL_AUDIT VALUES
+          (SYSDATE,
+          V_USERNAME,
+          V_PROCESS,
+          V_METHOD,
+          V_ELEMENT,
+          'AP');
 
-### Standalone SMART sandbox login
+        V_RETURN_ERROR := 2;
 
-1. Click **Connect to Epic SMART sandbox**.
-2. Complete Epic's sandbox authorization flow.
-3. Return to the app.
-4. Click **Load patient data from Epic sandbox**.
-5. Ask questions like:
-   - “Summarize the patient’s recent visits.”
-   - “What abnormal lab results are present?”
-   - “What active problems or medications are visible?”
+  SendEmail('AP',V_PROCESS,V_METHOD,V_ELEMENT,V_RETURN_ERROR);
 
-### EHR launch flow
+       RETURN;
 
-Use this launch URL from Epic's launchpad or simulator:
+          --INSERT INTO AUDIT TABLE
+          --CALL EMAIL PROCEDURE
+                --RETURN
+           END IF;
 
-```text
-https://localhost:5001/smart/launch
-```
+         ----------------------------------------------
+           ---CHECKS IF LEGAL ENTITY HAS MORE THAN ONE OPEN PERIOD
 
-Epic should call it with query parameters like:
+             INSERT INTO ATMOS_AP_ERRORS
+             SELECT DISTINCT NULL,
+             V_USER_SESSION_ID,
+            BA.SHORTNAME,
+             NULL, --SUPPLIER INVOICE NUMBER
+          NULL, --ALIGNE STMT IDENTIIFIER
+          NULL, --STATEMENT_ID
+             'LEGAL ENTITY: '||BA.SHORTNAME||' HAS MORE THAN ONE OPEN PERIOD IN ALIGNE',
+          V_PROCESS,
+                SYSDATE
+           FROM CONTROLPERIOD CP,
+                  CONTROLPERIODDEFINITION CPD,
+                CALENDARPARTDEFINITION CALPD,
+                CALENDARPART CALP,
+                CALENDAR CAL,
+                BUSINESSASSOCIATE BA
+         WHERE CP.CONTROLPERIODDEFINITION_ID = CPD.CONTROLPERIODDEFINITION_ID
+                  AND CPD.CALENDARPARTDEFINITION_ID = CALPD.CALENDARPARTDEFINITION_ID
+                  AND CP.CALENDARPART_ID = CALP.CALENDARPART_ID
+                  AND CALP.CALENDAR_ID = CAL.CALENDAR_ID
+                  AND CPD.CONTROLPERIODTYPE = -5002929
+                  AND CP.STATUS = '-5002926'
+                  AND CPD.ACCOUNTINGCOMPANY = BA.BUSINESSASSOCIATEHEADER_ID
+                  AND CPD.ACCOUNTINGCOMPANY IN (SELECT DISTINCT GM.MEMBEROBJECTID
+                FROM GROUPNAME GN,
+                      GROUPMEMBER GM
+                WHERE GROUPDEFINITION_ID = 1103
+                           AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                         AND GN.DISPLAYFLAG = 1
+                         AND GN.SHORTNAME = V_ELEMENT)
+           GROUP BY BA.SHORTNAME
+           HAVING COUNT(BA.SHORTNAME) > 1;
 
-```text
-/smart/launch?iss={FHIR_BASE_URL}&launch={LAUNCH_TOKEN}
-```
+            V_USER_SECURITY_CHK := SQL%ROWCOUNT;
 
-The app stores the SMART access token and patient context in the ASP.NET Core session.
+        IF V_USER_SECURITY_CHK > 0 THEN
 
-## Important implementation notes
+       INSERT INTO ATMOS_AP_GL_AUDIT VALUES
+      (SYSDATE,
+      V_USERNAME,
+      V_PROCESS,
+      V_METHOD,
+      V_ELEMENT,
+      'AP');
 
-- Uses OAuth authorization-code flow with PKCE (`S256`).
-- Uses `state` validation to protect the callback.
-- Uses server-side ASP.NET Core session storage for token demo purposes.
-- For production, replace in-memory session/cache with encrypted distributed storage, add refresh-token handling, validate ID tokens if used, and implement audit/security controls.
-- The chat prompt instructs the LLM to answer only from scrubbed FHIR context and not invent clinical facts.
+    V_RETURN_ERROR := 2;
 
-## Project layout
+ SendEmail('AP',V_PROCESS,V_METHOD,V_ELEMENT,V_RETURN_ERROR);
 
-```text
-EpicFhirPatientChat.sln
-src/EpicFhirPatientChat.Web/
-  Program.cs
-  appsettings.json
-  Models/AppModels.cs
-  Services/
-    EpicFhirClient.cs
-    OpenAiChatService.cs
-    PatientContextStore.cs
-    PatientDataScrubber.cs
-    SmartAuthService.cs
-  wwwroot/
-    index.html
-    app.js
-    styles.css
-```
+   RETURN;
+   --INSERT INTO AUDIT TABLE
+   --CALL EMAIL PROCEDURE
+            --RETURN
+           END IF;
+        -----------------------------------------------------------------
+
+        ---LEGAL ENTITIES OPEN PERIODS ARE NOT BETWEEN ORACLES
+
+        INSERT INTO ATMOS_AP_ERRORS
+            SELECT DISTINCT NULL,
+           V_USER_SESSION_ID,
+         BA.SHORTNAME,
+          NULL, --SUPPLIER INVOICE NUMBER
+   NULL, --ALIGNE STMT IDENTIIFIER
+      NULL, --STATEMENT_ID
+            'LEGAL ENTITY: '||BA.SHORTNAME||' OPEN PERIOD DOES NOT MATCH ORACLE OPEN PERIOD',
+   V_PROCESS,
+            SYSDATE
+       FROM CONTROLPERIOD CP,
+               CONTROLPERIODDEFINITION CPD,
+             CALENDARPARTDEFINITION CALPD,
+             CALENDARPART CALP,
+             CALENDAR CAL,
+             BUSINESSASSOCIATE BA
+        WHERE CP.CONTROLPERIODDEFINITION_ID = CPD.CONTROLPERIODDEFINITION_ID
+              AND CPD.CALENDARPARTDEFINITION_ID = CALPD.CALENDARPARTDEFINITION_ID
+            AND CP.CALENDARPART_ID = CALP.CALENDARPART_ID
+            AND CALP.CALENDAR_ID = CAL.CALENDAR_ID
+            AND CPD.CONTROLPERIODTYPE = -5002929
+            AND CP.STATUS = '-5002926'
+            AND CPD.ACCOUNTINGCOMPANY = BA.BUSINESSASSOCIATEHEADER_ID
+            AND CPD.ACCOUNTINGCOMPANY IN (SELECT DISTINCT GM.MEMBEROBJECTID
+               FROM GROUPNAME GN,
+                     GROUPMEMBER GM
+               WHERE GROUPDEFINITION_ID = 1103
+                      AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                      AND GN.DISPLAYFLAG = 1
+                      AND GN.SHORTNAME = V_ELEMENT)
+            AND CALP.BEGDATE NOT IN (SELECT START_DATE
+                                         FROM APPS.AT_VALID_PERIODS_V@ORACLEAP
+                         WHERE APPLICATION_NAME = 'Oracle Payables');
+
+        V_USER_SECURITY_CHK := SQL%ROWCOUNT;
+
+       IF V_USER_SECURITY_CHK > 0 THEN
+
+       INSERT INTO ATMOS_AP_GL_AUDIT VALUES
+      (SYSDATE,
+      V_USERNAME,
+      V_PROCESS,
+      V_METHOD,
+      V_ELEMENT,
+      'AP');
+
+    V_RETURN_ERROR := 2;
+
+ SendEmail('AP',V_PROCESS,V_METHOD,V_ELEMENT,V_RETURN_ERROR);
+
+   RETURN;
+
+   --INSERT INTO AUDIT TABLE
+   --CALL EMAIL PROCEDURE
+   --RETURN
+     END IF;
+
+        --DIVISION LEGAL ENTITIY CHECK COMPLETE
+        -------------------------------------------------------------------------------
+  --VALIDATION PROCESS FOR DIVISION ---
+  -------------------------------------------------------------------------------
+
+        --INSERT HEADER RECORDS BASED ON DIVISION
+
+           IF V_PROCESS = 'V' THEN --VALIDATION PROCESS
+
+            --DELETE PRIOR VALIDATION PROCESS RECORDS FOR THE DIVISION IN BOTH STAGING TABLES
+        DELETE
+     FROM ATMOS_AP_STAGE APS
+     WHERE APS.PROCESS = 'V'
+       AND APS.LEGAL_ENTITY IN (SELECT DISTINCT BA.SHORTNAME
+                     FROM GROUPNAME GN,
+                               GROUPMEMBER GM,
+                            BUSINESSASSOCIATE BA
+                    WHERE GROUPDEFINITION_ID = 1103
+                             AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                            AND GM.MEMBEROBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                         AND GN.DISPLAYFLAG = 1
+                         AND GN.SHORTNAME = V_ELEMENT); --DIVISION
+    DELETE
+    FROM ATMOS_AP_DETAIL_STAGE ADS
+    WHERE PROCESS = 'V'
+      AND ADS.LEGAL_ENTITY IN (SELECT DISTINCT BA.SHORTNAME
+                    FROM GROUPNAME GN,
+                             GROUPMEMBER GM,
+                           BUSINESSASSOCIATE BA
+                   WHERE GROUPDEFINITION_ID = 1103
+                           AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                           AND GM.MEMBEROBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                        AND GN.DISPLAYFLAG = 1
+                        AND GN.SHORTNAME = V_ELEMENT); --DIVISION
+
+
+       /*DELETE
+    FROM ATMOS_AP_ERRORS AAE
+    WHERE (PROCESS = 'V'
+    AND AAE.LEGAL_ENTITY IN (SELECT DISTINCT BA.SHORTNAME
+                    FROM GROUPNAME GN,
+                             GROUPMEMBER GM,
+                           BUSINESSASSOCIATE BA
+                   WHERE GROUPDEFINITION_ID = 1103
+                           AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                           AND GM.MEMBEROBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                        AND GN.DISPLAYFLAG = 1
+                        AND GN.SHORTNAME = V_ELEMENT)) OR (PROCESS = 'V' AND AAE.LEGAL_ENTITY IS NULL); --DIVISION   */
+
+     --INSERT STATEMENT RECORDS INTO TEMP TABLE WITH STATUS OF 'SETTLEMENT' FOR DIVISION AND VAILDATION
+
+               INSERT INTO ATMOS_AP_HEADER_TEMP
+                  SELECT DISTINCT ALS.ALIASVALUE1 VENDOR_ID,
+      CASE WHEN UPPER(C.EXTERNALSTATEMENTNUMBER) = 'ATMOS' THEN
+             STMTIDENTIFIER
+        WHEN C.EXTERNALSTATEMENTNUMBER IS NULL AND LE.SHORTNAME = 'GS-MdTx' THEN
+            STMT.STMTIDENTIFIER
+        ELSE C.EXTERNALSTATEMENTNUMBER
+        END SUPPLIER_INVOICE,
+                    --NVL(CMENT.COMMENTTEXT,STMT.STMTIDENTIFIER) SUPPLIER_INVOICE,
+                STMT.STMTDATE INVOICE_DATE,
+            --STMT.STMTDUEDATE PAYMENT_DATE,
+                 C.ACCOUNTINGPERIOD ACCOUNTINGPERIOD,
+                 ACCT.NAME VENDOR_SITE_CODE,
+                 STMT.STMTTOTAL STATEMENT_TOTAL,
+                 PM.TERM PAYMENT_METHOD,
+                 NULL,--U.USER_CODE FIRST_APPROVER,
+                 STMT.STMTDUEDATE PAYMENT_DATE,
+                 --STMT.STMTDATE INVOICE_DATE,
+                 BA.LEGALNAME COUNTERPARTY, --COUNTERPARTY MUST BE COUNTERPARTY
+                 LE.SHORTNAME LEGAL_ENTITY,
+                          STMT.STMTIDENTIFIER INVOICE_NUMBER,
+                 STMT.STATEMENT_ID STATEMENT_ID,
+              STMT.STMTSTATUS
+               FROM
+                        STATEMENT STMT
+                     LEFT OUTER JOIN (SELECT * FROM ALIAS WHERE ALIASDEFINITION_ID = -44) ALS ON STMT.BUSINESSASSOCIATE = ALS.ALIASOBJECTID
+                     LEFT OUTER JOIN CHARGE C ON STMT.STATEMENT_ID = C.STATEMENTID
+                     JOIN STATEMENTACCOUNT STMTACCT ON STMT.STATEMENTACCOUNT_ID = STMTACCT.STATEMENTACCOUNT_ID
+                     JOIN ACCOUNT ACCT ON ACCT.ACCOUNT_ID = STMTACCT.BUSINESSASSOCIATEACCOUNT
+                     JOIN STATEMENTACCOUNTDETAIL STMTACCTDET ON STMTACCT.STATEMENTACCOUNT_ID = STMTACCTDET.STATEMENTACCOUNT_ID
+                     JOIN BUSINESSASSOCIATE LE ON LE.BUSINESSASSOCIATEHEADER_ID = STMT.ACCOUNTINGCOMPANY
+                     JOIN BUSINESSASSOCIATE BA ON BA.BUSINESSASSOCIATEHEADER_ID = STMT.BUSINESSASSOCIATE
+                     JOIN TERM PM ON PM.TERM_ID = STMTACCTDET.PAYMENTMETHOD
+      JOIN (SELECT DISTINCT GM.MEMBEROBJECTID
+                               FROM GROUPNAME GN,
+                                   GROUPMEMBER GM
+                            WHERE GROUPDEFINITION_ID = 1103
+                                  AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                                  AND GN.DISPLAYFLAG = 1
+                                  AND GN.SHORTNAME = V_ELEMENT) OP_PD ON STMT.ACCOUNTINGCOMPANY = OP_PD.MEMBEROBJECTID --DIVISION
+              --JOIN ACCTGSTATUSCHANGEAUDIT AA ON AA.TOOBJECTID = STMT.STATEMENT_ID
+              --JOIN USERS U ON U.ASPUSER_ID = AA.LASTUPDATEUSER
+             WHERE STMT.STMTSTATUS = '1810' --SETTLEMENT
+             AND (BA.BEGDATE <= STMT.STMTDATE AND BA.ENDDATE > STMT.STMTDATE)
+             AND BA.DISPLAYFLAG = 1
+             AND STMT.STMTDATE BETWEEN LE.BEGDATE AND LE.ENDDATE
+        AND C.BUYSELLIND = '-5000068'  --buysell indicator equal buy
+      AND ((C.TRANSACTIONCODE NOT IN ('-5002320','-5002318','-5001760','-5002080','-5001764')) OR (C.TRANSACTIONCODE = '-5001764' AND C.PRICECOMPONENT_ID IN (1183,1187,1230,1200)))  --STORAGE VALUATION,VALUATION,INVENTORY,SALE
+         AND C.POSTEDDATE IS NULL;
+
+           V_HDR_CHK := SQL%ROWCOUNT;
+
+
+                     IF V_HDR_CHK = 0 THEN
+
+                         INSERT INTO ATMOS_AP_ERRORS VALUES
+                (NULL,
+                                 V_USER_SESSION_ID,
+                                 NULL,
+                                 NULL,
+                NULL,
+                NULL,
+                                 'NO STATEMENT RECORDS FOR DIVISION: '||V_ELEMENT,
+                V_PROCESS,
+                                 SYSDATE);
+
+          INSERT INTO ATMOS_AP_GL_AUDIT VALUES
+        (SYSDATE,
+        V_USERNAME,
+        V_PROCESS,
+        V_METHOD,
+        V_ELEMENT,
+        'AP');
+
+      V_RETURN_ERROR := 2;
+
+   SendEmail('AP',V_PROCESS,V_METHOD,V_ELEMENT,V_RETURN_ERROR);
+
+     RETURN;
+                          END IF;
+
+  --**********************************************************
+  -- PRELIMINARY OR FINAL FOR DIVISION
+  --**********************************************************
+            ELSE  -- PRELIMINARY OR FINAL FOR DIVISION
+
+           --DELETE PRIOR PROCESSED FINAL OR PRELIMINARY RECORDS FOR THE DIVISION
+      DELETE
+      FROM ATMOS_AP_STAGE APS
+      WHERE APS.PROCESS IN ('P','F')
+           AND APS.LEGAL_ENTITY IN (SELECT DISTINCT BA.SHORTNAME
+                         FROM GROUPNAME GN,
+                                  GROUPMEMBER GM,
+                                BUSINESSASSOCIATE BA
+                        WHERE GROUPDEFINITION_ID = 1103
+                             AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                             AND GM.MEMBEROBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                          AND GN.DISPLAYFLAG = 1
+                          AND GN.SHORTNAME = V_ELEMENT);
+
+      DELETE
+      FROM ATMOS_AP_DETAIL_STAGE ADS
+      WHERE ADS.PROCESS IN ('P','F')
+         AND ADS.LEGAL_ENTITY IN (SELECT DISTINCT BA.SHORTNAME
+                       FROM GROUPNAME GN,
+                               GROUPMEMBER GM,
+                             BUSINESSASSOCIATE BA
+                      WHERE GROUPDEFINITION_ID = 1103
+                             AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                             AND GM.MEMBEROBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                          AND GN.DISPLAYFLAG = 1
+                          AND GN.SHORTNAME = V_ELEMENT);
+
+     /*DELETE
+      FROM ATMOS_AP_ERRORS AAE
+      WHERE (AAE.PROCESS IN ('P','F')
+         AND AAE.LEGAL_ENTITY IN (SELECT DISTINCT BA.SHORTNAME
+                       FROM GROUPNAME GN,
+                               GROUPMEMBER GM,
+                             BUSINESSASSOCIATE BA
+                      WHERE GROUPDEFINITION_ID = 1103
+                             AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                             AND GM.MEMBEROBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                          AND GN.DISPLAYFLAG = 1
+                          AND GN.SHORTNAME = V_ELEMENT)) OR (AAE.PROCESS IN ('P','F') AND AAE.LEGAL_ENTITY IS NULL);  */
+
+              INSERT INTO ATMOS_AP_HEADER_TEMP
+                  SELECT DISTINCT ALS.ALIASVALUE1 VENDOR_ID,
+      CASE WHEN UPPER(C.EXTERNALSTATEMENTNUMBER) = 'ATMOS' THEN
+             STMTIDENTIFIER
+        WHEN C.EXTERNALSTATEMENTNUMBER IS NULL AND LE.SHORTNAME = 'GS-MdTx' THEN
+            STMT.STMTIDENTIFIER
+        ELSE C.EXTERNALSTATEMENTNUMBER
+        END SUPPLIER_INVOICE,
+                    --NVL(CMENT.COMMENTTEXT,STMT.STMTIDENTIFIER) SUPPLIER_INVOICE,
+            --STMT.STMTDUEDATE INVOICE_NUMBER,
+            STMT.STMTDATE INVOICE_DATE, --INVOICE DATE
+                 C.ACCOUNTINGPERIOD ACCOUNTINGPERIOD,
+                 ACCT.NAME VENDOR_SITE_CODE,
+                 STMT.STMTTOTAL STATEMENT_TOTAL,
+                 PM.TERM PAYMENT_METHOD,
+                 U.USERID FIRST_APPROVER,
+                 STMT.STMTDUEDATE PAYMENT_DATE,
+                 --STMT.STMTDATE INVOICE_DATE,
+                 BA.LEGALNAME COUNTERPARTY,
+                 LE.SHORTNAME LEGAL_ENTITY,
+                  STMT.STMTIDENTIFIER INVOICE_NUMBER,
+                 STMT.STATEMENT_ID STATEMENT_ID,
+              STMT.STMTSTATUS
+               FROM
+                        STATEMENT STMT
+                     LEFT OUTER JOIN (SELECT * FROM ALIAS WHERE ALIASDEFINITION_ID = -44) ALS ON STMT.BUSINESSASSOCIATE = ALS.ALIASOBJECTID
+                     LEFT OUTER JOIN CHARGE C ON STMT.STATEMENT_ID = C.STATEMENTID
+                     JOIN STATEMENTACCOUNT STMTACCT ON STMT.STATEMENTACCOUNT_ID = STMTACCT.STATEMENTACCOUNT_ID
+                     JOIN ACCOUNT ACCT ON ACCT.ACCOUNT_ID = STMTACCT.BUSINESSASSOCIATEACCOUNT
+                     JOIN STATEMENTACCOUNTDETAIL STMTACCTDET ON STMTACCT.STATEMENTACCOUNT_ID = STMTACCTDET.STATEMENTACCOUNT_ID
+                     JOIN BUSINESSASSOCIATE LE ON LE.BUSINESSASSOCIATEHEADER_ID = STMT.ACCOUNTINGCOMPANY
+                     JOIN BUSINESSASSOCIATE BA ON BA.BUSINESSASSOCIATEHEADER_ID = STMT.BUSINESSASSOCIATE
+                     JOIN TERM PM ON PM.TERM_ID = STMTACCTDET.PAYMENTMETHOD
+              JOIN ACCTGSTATUSCHANGEAUDIT AA ON AA.TOOBJECTID = STMT.STATEMENT_ID
+              JOIN aspuser U ON U.ASPUSER_ID = AA.LASTUPDATEUSER
+              JOIN (SELECT DISTINCT CPD.ACCOUNTINGCOMPANY,CALP.BEGDATE
+                          FROM CONTROLPERIOD CP,
+                                 CONTROLPERIODDEFINITION CPD,
+                             CALENDARPARTDEFINITION CALPD,
+                             CALENDARPART CALP,
+                             CALENDAR CAL,
+                           GROUPNAME GN,
+                                GROUPMEMBER GM
+                    WHERE CP.CONTROLPERIODDEFINITION_ID = CPD.CONTROLPERIODDEFINITION_ID
+                             AND CPD.CALENDARPARTDEFINITION_ID = CALPD.CALENDARPARTDEFINITION_ID
+                            AND CP.CALENDARPART_ID = CALP.CALENDARPART_ID
+                            AND CALP.CALENDAR_ID = CAL.CALENDAR_ID
+                            AND CPD.CONTROLPERIODTYPE = '-5002929' --ACCOUNTING
+                            AND CP.STATUS = '-5002926'--OPEN
+                         AND CPD.ACCOUNTINGCOMPANY = GM.MEMBEROBJECTID
+                         AND GROUPDEFINITION_ID = 1103
+                                AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                             AND GN.DISPLAYFLAG = 1
+                             AND GN.SHORTNAME = V_ELEMENT) OP_PD ON STMT.ACCOUNTINGCOMPANY = OP_PD.ACCOUNTINGCOMPANY
+                WHERE STMT.STMTSTATUS ='-16000028'
+                 AND (BA.BEGDATE <= STMT.STMTDATE AND BA.ENDDATE > STMT.STMTDATE)
+                 AND BA.DISPLAYFLAG = 1
+                 AND STMT.STMTDATE BETWEEN LE.BEGDATE AND LE.ENDDATE
+                 AND AA.TOSTATUS = '-16000028'
+                 AND C.ACCOUNTINGPERIOD = OP_PD.BEGDATE
+                 AND C.BUYSELLIND = '-5000068'
+     AND ((C.TRANSACTIONCODE NOT IN ('-5002320','-5002318','-5001760','-5002080','-5001764')) OR (C.TRANSACTIONCODE = '-5001764' AND C.PRICECOMPONENT_ID IN (1183,1187,1230,1200)))  --STORAGE VALUATION,VALUATION,INVENTORY,SALE
+            AND C.POSTEDDATE IS NULL;
+
+          V_HDR_CHK := SQL%ROWCOUNT;
+
+         IF V_HDR_CHK = 0 THEN
+
+                INSERT INTO ATMOS_AP_ERRORS VALUES
+                  (NULL,
+                                 V_USER_SESSION_ID,
+                                 NULL,
+                                 NULL,
+                NULL,
+                NULL,
+                                 'NO STATEMENT RECORDS FOR DIVISION: '||V_ELEMENT,
+                V_PROCESS,
+                                 SYSDATE);
+
+       INSERT INTO ATMOS_AP_GL_AUDIT VALUES
+      (SYSDATE,
+      V_USERNAME,
+      V_PROCESS,
+      V_METHOD,
+      V_ELEMENT,
+      'AP');
+
+    V_RETURN_ERROR := 2;
+
+ SendEmail('AP',V_PROCESS,V_METHOD,V_ELEMENT,V_RETURN_ERROR);
+
+   RETURN;
+
+           END IF;
+        END IF;
+
+
+------------------------------------------------------------------------
+--**********************************************************************
+
+  ---------------------------------------------------------
+  --PROCESS IS PERFORMED FOR ALL
+  ---------------------------------------------------------
+    ELSIF V_METHOD = 'A' THEN
+
+ DELETE
+     FROM ATMOS_AP_ERRORS AAE
+     WHERE (AAE.LEGAL_ENTITY <> 'GS-MdTx') OR (AAE.LEGAL_ENTITY IS NULL);
+
+             --NUMBER OF LEGAL ENTITIES ARE IN THE SELECTED DIVISION
+                SELECT COUNT(DISTINCT BA.SHORTNAME)
+              INTO V_LE_DIVISION
+             FROM GROUPNAME GN,
+                     GROUPMEMBER GM,
+                   BUSINESSASSOCIATE BA
+             WHERE GROUPDEFINITION_ID = 1103
+                   AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                   AND GM.MEMBEROBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                   AND GN.DISPLAYFLAG = 1
+                   AND GN.SHORTNAME <> 'GS_MdTx'
+                 AND BA.DISPLAYFLAG = 1; --DIVISION PARAMETER
+
+        --NUMBER OF LEGAL ENTITIES THE USER HAVE ACCESS TO IN THE SELECTED DIVISION
+
+--RTC1
+               SELECT COUNT(DISTINCT BA.SHORTNAME)
+              INTO V_USER_LE_DIVISION
+             FROM GROUPNAME GN,
+                 GROUPMEMBER GM,
+                BUSINESSASSOCIATE BA,
+                SECUREDOBJECTRIGHT SOR,
+                aspuser U,
+
+	IDP.CSUSER CU,	         --CRD.CSUSER CU,	 
+	CRD.ALIGNEUSER AU,
+         IDP.CSLOGIN CLOG, 	--CRD.CSLOGIN CLOG,
+
+   CRD.USERGROUPUSER UGU
+           WHERE GROUPDEFINITION_ID = 1103
+                   AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                   AND GM.MEMBEROBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                   AND SOR.OWNEROBJECTTYPE = -206
+                   AND SOR.SECUREDOBJECTTYPE = -201
+                   AND SOR.SECUREDOBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                   AND SOR.OWNEROBJECTID =U.ASPUSER_ID
+       AND SOR.PERMISSION = -5002275
+                   AND U.ACTIVEFLAG = 1
+                   AND GN.SHORTNAME <> 'GS_MdTx' --DIVISION PARAMETER
+          AND CU.EXTERNALID = V_USERNAME --USERNAMR PARAMETER ---***********
+          AND CU.ID = CLOG.CSUSERID
+
+          AND CLOG.LOGINNAME = AU.LOGINNAME          --AND CLOG.LOGINNAME = U.userid--DIVISION PARAMETER
+	  AND AU.LOGINNAME = U.USERID --new 
+
+       	  AND BA.DISPLAYFLAG = 1
+	  AND UGU.CSUSER_ID = AU.ALIGNEUSERID	--AND UGU.CSUSER_ID = CLOG.CSUSERID
+  	  AND UGU.USERGROUP_ID = 1030;--DIVISION PARAMETER
+
+             IF V_LE_DIVISION <> V_USER_LE_DIVISION THEN
+
+--RTC1
+           INSERT INTO ATMOS_AP_ERRORS --INSERT THE MISSING LEGAL ENTITY INTO THE ERROR TABLE
+                 SELECT DISTINCT NULL,
+                   V_USER_SESSION_ID,
+                  BA.SHORTNAME,
+                  NULL, --SUPPLIER INVOICE NUMBER
+             NULL, --ALIGNE STMT IDENTIIFIER
+             NULL, --STATEMENT_ID
+                  'USER DOES NOT HAVE ACCESS TO LEGAL ENTITY '||BA.SHORTNAME||' IN DIVISION '||V_ELEMENT,
+             V_PROCESS,
+              SYSDATE
+                   FROM GROUPNAME GN,
+                      GROUPMEMBER GM,
+                    BUSINESSASSOCIATE BA
+                  WHERE GROUPDEFINITION_ID = 1103
+                    AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                    AND GM.MEMBEROBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                    AND GN.SHORTNAME <> 'GS_MdTx'
+     AND BA.DISPLAYFLAG = 1
+                    AND BA.BUSINESSASSOCIATEHEADER_ID NOT IN (SELECT DISTINCT BA.BUSINESSASSOCIATEHEADER_ID
+                      FROM GROUPNAME GN,
+                              GROUPMEMBER GM,
+                              BUSINESSASSOCIATE BA,
+                              SECUREDOBJECTRIGHT SOR,
+                              aspuser U,
+
+			IDP.CSUSER CU,          --CRD.CSUSER CU,
+                        IDP.CSLOGIN CLOG, 	--CRD.CSLOGIN CLOG,
+      			CRD.ALIGNEUSER AU,			 
+       CRD.USERGROUPUSER UGU
+                        WHERE GROUPDEFINITION_ID = 1103
+                                AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                                AND GM.MEMBEROBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                                AND SOR.OWNEROBJECTTYPE = -206
+                                AND SOR.SECUREDOBJECTTYPE = -201
+                                AND SOR.SECUREDOBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                                AND SOR.OWNEROBJECTID =U.ASPUSER_ID
+        AND SOR.PERMISSION = -5002275
+                                AND U.ACTIVEFLAG = 1
+        AND BA.DISPLAYFLAG = 1
+                                AND GN.SHORTNAME <> 'GS_MdTx' --DIVISION PARAMETER
+                       AND CU.EXTERNALID = V_USERNAME --USERNAMR PARAMETER ---***********
+                       AND CU.ID = CLOG.CSUSERID
+
+	              AND CLOG.LOGINNAME = AU.LOGINNAME                       --AND CLOG.LOGINNAME = U.userid
+		      AND AU.LOGINNAME = U.USERID --new 		      
+        	      AND UGU.CSUSER_ID = AU.ALIGNEUSERID	--AND UGU.CSUSER_ID = CLOG.CSUSERID
+        AND UGU.USERGROUP_ID = 1030);
+
+        INSERT INTO ATMOS_AP_GL_AUDIT VALUES
+      (SYSDATE,
+      V_USERNAME,
+      V_PROCESS,
+      V_METHOD,
+      V_ELEMENT,
+      'AP');
+
+    V_RETURN_ERROR := 2;
+
+ SendEmail('AP',V_PROCESS,V_METHOD,V_ELEMENT,V_RETURN_ERROR);
+
+   RETURN;
+          -- CALL EMAIL PROCEDURE
+          --INSERT IN AUDIT TABLE
+          --RETURN; END PROCESS
+             END IF;
+
+        ------------------------------------------------
+        --IF LEGAL ENTITY DOES NOT HAVE AN OPEN PERIOD
+        INSERT INTO ATMOS_AP_ERRORS
+       SELECT DISTINCT NULL,
+               V_USER_SESSION_ID,
+               BA.SHORTNAME,
+               NULL,
+            NULL,
+           NULL,
+               'NO OPEN PERIOD FOR LEGAL ENTITY: '||BA.SHORTNAME,
+           V_PROCESS,
+             SYSDATE
+        FROM  GROUPNAME GN,
+                GROUPMEMBER GM,
+            BUSINESSASSOCIATE BA
+        WHERE GROUPDEFINITION_ID = 1103
+                  AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+      AND BA.DISPLAYFLAG = 1
+              AND GN.DISPLAYFLAG = 1
+              AND GN.SHORTNAME <> 'GS_MdTx'
+            AND GM.MEMBEROBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+            AND GM.MEMBEROBJECTID NOT IN (SELECT DISTINCT CPD.ACCOUNTINGCOMPANY
+                                   FROM CONTROLPERIOD CP,
+                            CONTROLPERIODDEFINITION CPD,
+                            CALENDARPARTDEFINITION CALPD,
+                            CALENDARPART CALP,
+                            CALENDAR CAL
+                         WHERE CP.CONTROLPERIODDEFINITION_ID = CPD.CONTROLPERIODDEFINITION_ID
+                                 AND CPD.CALENDARPARTDEFINITION_ID = CALPD.CALENDARPARTDEFINITION_ID
+                              AND CP.CALENDARPART_ID = CALP.CALENDARPART_ID
+                              AND CALP.CALENDAR_ID = CAL.CALENDAR_ID
+                              AND CPD.CONTROLPERIODTYPE = '-5002929'
+                              AND CP.STATUS = '-5002926');
+
+                 V_USER_SECURITY_CHK := SQL%ROWCOUNT;
+
+     IF V_USER_SECURITY_CHK > 0 THEN
+
+      INSERT INTO ATMOS_AP_GL_AUDIT VALUES
+      (SYSDATE,
+      V_USERNAME,
+      V_PROCESS,
+      V_METHOD,
+      V_ELEMENT,
+      'AP');
+
+    V_RETURN_ERROR := 2;
+
+ SendEmail('AP',V_PROCESS,V_METHOD,V_ELEMENT,V_RETURN_ERROR);
+
+   RETURN;
+
+       END IF;
+
+     ----------------------------------------------
+       ---IF LEGAL ENTITY HAS MORE THAN ONE OPEN PERIOD
+
+          INSERT INTO ATMOS_AP_ERRORS
+         SELECT NULL,
+          V_USER_SESSION_ID,
+          BA.SHORTNAME,
+          NULL,
+    NULL,
+    NULL,
+          'LEGAL ENTITY: '||BA.SHORTNAME||' HAS MORE THAN ONE OPEN PERIOD IN ALIGNE',
+    V_PROCESS,
+          SYSDATE
+          FROM CONTROLPERIOD CP,
+            CONTROLPERIODDEFINITION CPD,
+            CALENDARPARTDEFINITION CALPD,
+            CALENDARPART CALP,
+            CALENDAR CAL,
+            BUSINESSASSOCIATE BA
+      WHERE CP.CONTROLPERIODDEFINITION_ID = CPD.CONTROLPERIODDEFINITION_ID
+             AND CPD.CALENDARPARTDEFINITION_ID = CALPD.CALENDARPARTDEFINITION_ID
+             AND CP.CALENDARPART_ID = CALP.CALENDARPART_ID
+             AND CALP.CALENDAR_ID = CAL.CALENDAR_ID
+             AND CPD.CONTROLPERIODTYPE = -5002929
+             AND CP.STATUS = '-5002926'
+    AND BA.DISPLAYFLAG = 1
+             AND CPD.ACCOUNTINGCOMPANY = BA.BUSINESSASSOCIATEHEADER_ID
+             AND CPD.ACCOUNTINGCOMPANY IN (SELECT DISTINCT GM.MEMBEROBJECTID
+                                FROM GROUPNAME GN,
+                            GROUPMEMBER GM
+                      WHERE GROUPDEFINITION_ID = 1103
+                                 AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                             AND GN.DISPLAYFLAG = 1
+                             AND GN.SHORTNAME <> 'GS_MdTx')
+      GROUP BY BA.SHORTNAME
+      HAVING COUNT(BA.SHORTNAME) > 1;
+
+       V_USER_SECURITY_CHK := SQL%ROWCOUNT;
+
+     IF V_USER_SECURITY_CHK > 0 THEN
+
+   INSERT INTO ATMOS_AP_GL_AUDIT VALUES
+      (SYSDATE,
+      V_USERNAME,
+      V_PROCESS,
+      V_METHOD,
+      V_ELEMENT,
+      'AP');
+
+    V_RETURN_ERROR := 2;
+
+ SendEmail('AP',V_PROCESS,V_METHOD,V_ELEMENT,V_RETURN_ERROR);
+
+   RETURN;
+
+   -- CALL EMAIL PROCEDURE
+          --INSERT IN AUDIT TABLE
+          --RETURN; END PROCESS
+
+  END IF;
+
+    -----------------------------------------------------------------
+     --LEGAL ENTITIES OPEN PERIODS ARE NOT BETWEEN ORACLES
+
+    INSERT INTO ATMOS_AP_ERRORS
+    SELECT DISTINCT NULL,
+     V_USER_SESSION_ID,
+     BA.LEGALNAME,
+     NULL,
+  NULL,
+  NULL,
+     'LEGAL ENTITY: '||BA.LEGALNAME||' OPEN PERIOD DOES NOT MATCH ORACLE OPEN PERIOD',
+  V_PROCESS,
+     SYSDATE
+    FROM CONTROLPERIOD CP,
+         CONTROLPERIODDEFINITION CPD,
+        CALENDARPARTDEFINITION CALPD,
+        CALENDARPART CALP,
+        CALENDAR CAL,
+        BUSINESSASSOCIATE BA
+   WHERE CP.CONTROLPERIODDEFINITION_ID = CPD.CONTROLPERIODDEFINITION_ID
+         AND CPD.CALENDARPARTDEFINITION_ID = CALPD.CALENDARPARTDEFINITION_ID
+         AND CP.CALENDARPART_ID = CALP.CALENDARPART_ID
+         AND CALP.CALENDAR_ID = CAL.CALENDAR_ID
+         AND CPD.CONTROLPERIODTYPE = -5002929
+         AND CP.STATUS = '-5002926'
+   AND BA.DISPLAYFLAG = 1
+         AND CPD.ACCOUNTINGCOMPANY = BA.BUSINESSASSOCIATEHEADER_ID
+         AND CPD.ACCOUNTINGCOMPANY IN (SELECT DISTINCT GM.MEMBEROBJECTID
+                               FROM GROUPNAME GN,
+                           GROUPMEMBER GM
+                     WHERE GROUPDEFINITION_ID = 1103
+                                AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                            AND GN.DISPLAYFLAG = 1
+                            AND GN.SHORTNAME <> 'GS_MdTx')
+                 AND CALP.BEGDATE NOT IN (SELECT START_DATE
+                                             FROM APPS.AT_VALID_PERIODS_V@ORACLEAP
+                              WHERE APPLICATION_NAME = 'Oracle Payables');
+
+
+   V_USER_SECURITY_CHK := SQL%ROWCOUNT;
+
+      IF V_USER_SECURITY_CHK > 0 THEN
+
+
+    INSERT INTO ATMOS_AP_GL_AUDIT VALUES
+      (SYSDATE,
+      V_USERNAME,
+      V_PROCESS,
+      V_METHOD,
+      V_ELEMENT,
+      'AP');
+
+    V_RETURN_ERROR := 2;
+
+ SendEmail('AP',V_PROCESS,V_METHOD,V_ELEMENT,V_RETURN_ERROR);
+
+   RETURN;
+      -- CALL EMAIL PROCEDURE
+
+     END IF;
+
+
+
+    -------------------------------------------------------------------------------
+
+       --INSERT HEADER RECORDS BASED ON ALL LEGAL ENTITIES EXCLUDING MID-TEX
+
+          IF V_PROCESS = 'V' THEN
+
+    --DBMS_OUTPUT.PUT_LINE('I got here V_PROCESS = A:');
+
+
+        DELETE
+     FROM ATMOS_AP_STAGE APS
+     WHERE APS.PROCESS = 'V'
+        AND APS.LEGAL_ENTITY <> 'GS-MdTx';
+
+
+     DELETE
+     FROM ATMOS_AP_DETAIL_STAGE ADS
+     WHERE PROCESS = 'V'
+        AND ADS.LEGAL_ENTITY <> 'GS-MdTx';
+
+     /*DELETE
+     FROM ATMOS_AP_ERRORS AAE
+     WHERE (PROCESS = 'V'
+        AND AAE.LEGAL_ENTITY <> 'GS-MdTx') OR (PROCESS = 'V' AND AAE.LEGAL_ENTITY IS NULL); */
+
+
+        INSERT INTO ATMOS_AP_HEADER_TEMP
+                  SELECT DISTINCT ALS.ALIASVALUE1 VENDOR_ID,
+      CASE WHEN UPPER(C.EXTERNALSTATEMENTNUMBER) = 'ATMOS' THEN
+             STMTIDENTIFIER
+        WHEN C.EXTERNALSTATEMENTNUMBER IS NULL AND LE.SHORTNAME = 'GS-MdTx' THEN
+            STMT.STMTIDENTIFIER
+        ELSE C.EXTERNALSTATEMENTNUMBER
+        END SUPPLIER_INVOICE,
+                    --NVL(CMENT.COMMENTTEXT,STMT.STMTIDENTIFIER) SUPPLIER_INVOICE,
+            --STMT.STMTDUEDATE PAYMENT_DATE,
+                 STMT.STMTDATE INVOICE_DATE,
+                 C.ACCOUNTINGPERIOD ACCOUNTINGPERIOD,
+                 ACCT.NAME VENDOR_SITE_CODE,
+                 STMT.STMTTOTAL STATEMENT_TOTAL,
+                 PM.TERM PAYMENT_METHOD,
+                 NULL,--U.USER_CODE FIRST_APPROVER,
+                 --STMT.STMTDATE INVOICE_DATE,
+                 STMT.STMTDUEDATE PAYMENT_DATE,
+                 BA.LEGALNAME COUNTERPARTY, --COUNTERPARTY MUST BE COUNTERPARTY
+                 LE.SHORTNAME LEGAL_ENTITY,
+                          STMT.STMTIDENTIFIER INVOICE_NUMBER,
+                 STMT.STATEMENT_ID STATEMENT_ID,
+              STMT.STMTSTATUS
+               FROM
+                        STATEMENT STMT
+                     LEFT OUTER JOIN (SELECT * FROM ALIAS WHERE ALIASDEFINITION_ID = -44) ALS ON STMT.BUSINESSASSOCIATE = ALS.ALIASOBJECTID
+                     LEFT OUTER JOIN CHARGE C ON STMT.STATEMENT_ID = C.STATEMENTID
+                     JOIN STATEMENTACCOUNT STMTACCT ON STMT.STATEMENTACCOUNT_ID = STMTACCT.STATEMENTACCOUNT_ID
+                     JOIN ACCOUNT ACCT ON ACCT.ACCOUNT_ID = STMTACCT.BUSINESSASSOCIATEACCOUNT
+                     JOIN STATEMENTACCOUNTDETAIL STMTACCTDET ON STMTACCT.STATEMENTACCOUNT_ID = STMTACCTDET.STATEMENTACCOUNT_ID
+                     JOIN BUSINESSASSOCIATE LE ON LE.BUSINESSASSOCIATEHEADER_ID = STMT.ACCOUNTINGCOMPANY
+                     JOIN BUSINESSASSOCIATE BA ON BA.BUSINESSASSOCIATEHEADER_ID = STMT.BUSINESSASSOCIATE
+                     JOIN TERM PM ON PM.TERM_ID = STMTACCTDET.PAYMENTMETHOD
+              --JOIN ACCTGSTATUSCHANGEAUDIT AA ON AA.TOOBJECTID = STMT.STATEMENT_ID
+              --JOIN USERS U ON U.ASPUSER_ID = AA.LASTUPDATEUSER
+             WHERE STMT.STMTSTATUS = '1810' --SETTLEMENT
+                 AND (BA.BEGDATE <= STMT.STMTDATE AND BA.ENDDATE > STMT.STMTDATE)
+                AND BA.DISPLAYFLAG = 1
+                 AND STMT.STMTDATE BETWEEN LE.BEGDATE AND LE.ENDDATE
+            AND C.BUYSELLIND = '-5000068'
+             AND ((C.TRANSACTIONCODE NOT IN ('-5002320','-5002318','-5001760','-5002080','-5001764')) OR (C.TRANSACTIONCODE = '-5001764' AND C.PRICECOMPONENT_ID IN (1183,1187,1230,1200)))  --STORAGE VALUATION,VALUATION,INVENTORY,SALE
+             AND STMT.ACCOUNTINGCOMPANY <> '1059' --MIDTEX LEGAL ENTITY
+             AND C.POSTEDDATE IS NULL;
+
+            V_HDR_CHK := SQL%ROWCOUNT;
+
+     --DBMS_OUTPUT.PUT_LINE('V_HDR_CHK FOR ALL EXP MIDTEX '||V_HDR_CHK);
+
+         IF V_HDR_CHK = 0 THEN
+
+                         INSERT INTO ATMOS_AP_ERRORS VALUES
+         (NULL,
+                                 V_USER_SESSION_ID,
+                                 NULL,
+                                 NULL,
+         NULL,
+         NULL,
+                                 'NO STATEMENT RECORDS FOR DIVISION: '||V_ELEMENT,
+         V_PROCESS,
+                                 SYSDATE);
+
+
+       INSERT INTO ATMOS_AP_GL_AUDIT VALUES
+      (SYSDATE,
+      V_USERNAME,
+      V_PROCESS,
+      V_METHOD,
+      V_ELEMENT,
+      'AP');
+
+    V_RETURN_ERROR := 2;
+
+ SendEmail('AP',V_PROCESS,V_METHOD,V_ELEMENT,V_RETURN_ERROR);
+
+   RETURN;
+
+
+
+                     END IF;
+
+
+         ELSE  -- PRELIMINARY OR FINAL FOR ALL EX. MID-TEX
+
+
+
+
+     DELETE
+     FROM ATMOS_AP_STAGE APS
+     WHERE APS.PROCESS IN ('P','F')
+        AND APS.LEGAL_ENTITY <> 'GS-MdTx';
+
+
+     DELETE
+     FROM ATMOS_AP_DETAIL_STAGE ADS
+     WHERE PROCESS IN ('P','F')
+        AND ADS.LEGAL_ENTITY <> 'GS-MdTx';
+
+
+        /*DELETE
+     FROM ATMOS_AP_ERRORS AAE
+     WHERE (PROCESS IN ('P','F')
+        AND AAE.LEGAL_ENTITY <> 'GS-MdTx') OR (PROCESS IN ('P','F')
+        AND AAE.LEGAL_ENTITY IS NULL); */
+
+
+
+     INSERT INTO ATMOS_AP_HEADER_TEMP
+                  SELECT DISTINCT ALS.ALIASVALUE1 VENDOR_ID,
+      CASE WHEN UPPER(C.EXTERNALSTATEMENTNUMBER) = 'ATMOS' THEN
+             STMTIDENTIFIER
+        WHEN C.EXTERNALSTATEMENTNUMBER IS NULL AND LE.SHORTNAME = 'GS-MdTx' THEN
+            STMT.STMTIDENTIFIER
+        ELSE C.EXTERNALSTATEMENTNUMBER
+        END SUPPLIER_INVOICE,
+                    --NVL(CMENT.COMMENTTEXT,STMT.STMTIDENTIFIER) SUPPLIER_INVOICE,
+           -- STMT.STMTDUEDATE INVOICE_NUMBER,
+                 STMT.STMTDATE INVOICE_DATE,
+                 C.ACCOUNTINGPERIOD ACCOUNTINGPERIOD,
+                 ACCT.NAME VENDOR_SITE_CODE,
+                 STMT.STMTTOTAL STATEMENT_TOTAL,
+                 PM.TERM PAYMENT_METHOD,
+                 U.USERID FIRST_APPROVER,
+                 STMT.STMTDUEDATE PAYMENT_DATE,
+                 --STMT.STMTDATE INVOICE_DATE,
+                 BA.LEGALNAME COUNTERPARTY,
+                 LE.SHORTNAME LEGAL_ENTITY,
+                  STMT.STMTIDENTIFIER INVOICE_NUMBER,
+                 STMT.STATEMENT_ID STATEMENT_ID,
+              STMT.STMTSTATUS
+               FROM
+                        STATEMENT STMT
+                     LEFT OUTER JOIN (SELECT * FROM ALIAS WHERE ALIASDEFINITION_ID = -44) ALS ON STMT.BUSINESSASSOCIATE = ALS.ALIASOBJECTID
+                     LEFT OUTER JOIN CHARGE C ON STMT.STATEMENT_ID = C.STATEMENTID
+                     JOIN STATEMENTACCOUNT STMTACCT ON STMT.STATEMENTACCOUNT_ID = STMTACCT.STATEMENTACCOUNT_ID
+                     JOIN ACCOUNT ACCT ON ACCT.ACCOUNT_ID = STMTACCT.BUSINESSASSOCIATEACCOUNT
+                     JOIN STATEMENTACCOUNTDETAIL STMTACCTDET ON STMTACCT.STATEMENTACCOUNT_ID = STMTACCTDET.STATEMENTACCOUNT_ID
+                     JOIN BUSINESSASSOCIATE LE ON LE.BUSINESSASSOCIATEHEADER_ID = STMT.ACCOUNTINGCOMPANY
+                     JOIN BUSINESSASSOCIATE BA ON BA.BUSINESSASSOCIATEHEADER_ID = STMT.BUSINESSASSOCIATE
+                     JOIN TERM PM ON PM.TERM_ID = STMTACCTDET.PAYMENTMETHOD
+              JOIN ACCTGSTATUSCHANGEAUDIT AA ON AA.TOOBJECTID = STMT.STATEMENT_ID
+              JOIN aspuser U ON U.ASPUSER_ID = AA.LASTUPDATEUSER
+              JOIN (SELECT DISTINCT CPD.ACCOUNTINGCOMPANY,
+                      CALP.BEGDATE
+                             FROM CONTROLPERIOD CP,
+                         CONTROLPERIODDEFINITION CPD,
+                         CALENDARPARTDEFINITION CALPD,
+                         CALENDARPART CALP,
+                         CALENDAR CAL,
+       BUSINESSASSOCIATE B
+                      WHERE CP.CONTROLPERIODDEFINITION_ID = CPD.CONTROLPERIODDEFINITION_ID
+                              AND CPD.CALENDARPARTDEFINITION_ID = CALPD.CALENDARPARTDEFINITION_ID
+                           AND CP.CALENDARPART_ID = CALP.CALENDARPART_ID
+                           AND CALP.CALENDAR_ID = CAL.CALENDAR_ID
+                           AND CPD.CONTROLPERIODTYPE = '-5002929'
+                           AND CP.STATUS = '-5002926'
+                        AND CPD.ACCOUNTINGCOMPANY = B.BUSINESSASSOCIATEHEADER_ID
+           AND B.SHORTNAME <> 'GS-MdTx') OP_PD ON STMT.ACCOUNTINGCOMPANY = OP_PD.ACCOUNTINGCOMPANY
+                WHERE STMT.STMTSTATUS ='-16000028'
+                 AND (BA.BEGDATE <= STMT.STMTDATE AND BA.ENDDATE > STMT.STMTDATE)
+             AND BA.DISPLAYFLAG = 1
+                 AND STMT.STMTDATE BETWEEN LE.BEGDATE AND LE.ENDDATE
+                 AND AA.TOSTATUS = '-16000028'
+                 AND C.ACCOUNTINGPERIOD = OP_PD.BEGDATE
+                 AND C.BUYSELLIND = '-5000068'
+          AND ((C.TRANSACTIONCODE NOT IN ('-5002320','-5002318','-5001760','-5002080','-5001764')) OR (C.TRANSACTIONCODE = '-5001764' AND C.PRICECOMPONENT_ID IN (1183,1187,1230,1200)))  --STORAGE VALUATION,VALUATION,INVENTORY,SALE
+              AND C.POSTEDDATE IS NULL;
+         --AND STMT.STATEMENT_ID = 3584;
+
+
+       V_HDR_CHK := SQL%ROWCOUNT;
+
+
+           IF V_HDR_CHK = 0 THEN
+
+                         INSERT INTO ATMOS_AP_ERRORS VALUES
+         (NULL,
+                                 V_USER_SESSION_ID,
+                                 NULL,
+                                 NULL,
+         NULL,
+         NULL,
+                                 'NO STATEMENT RECORDS FOR DIVISION: '||V_ELEMENT,
+         V_PROCESS,
+                                 SYSDATE);
+
+     INSERT INTO ATMOS_AP_GL_AUDIT VALUES
+      (SYSDATE,
+      V_USERNAME,
+      V_PROCESS,
+      V_METHOD,
+      V_ELEMENT,
+      'AP');
+
+    V_RETURN_ERROR := 2;
+
+ SendEmail('AP',V_PROCESS,V_METHOD,V_ELEMENT,V_RETURN_ERROR);
+
+   RETURN;
+
+
+
+
+
+
+          END IF;
+      END IF;
+
+------------------------------------------------------------------------
+--********************************************************************************
+---IF PROCESS RAN BY LEGAL ENTITY
+--**********************************************************************************
+ ELSE
+
+
+ DELETE
+     FROM ATMOS_AP_ERRORS AAE
+     WHERE (AAE.LEGAL_ENTITY = V_ELEMENT) OR (AAE.LEGAL_ENTITY IS NULL);
+
+
+    --CHECKS NUMBER OF OPEN PERIOD FOR LEGAL ENTITY IN ALIGNE
+
+
+         SELECT COUNT(CALP.BEGDATE)
+       INTO V_LE_OPEN
+       FROM CONTROLPERIOD CP,
+           CONTROLPERIODDEFINITION CPD,
+           CALENDARPARTDEFINITION CALPD,
+           CALENDARPART CALP,
+           CALENDAR CAL,
+     BUSINESSASSOCIATE B
+         WHERE CP.CONTROLPERIODDEFINITION_ID = CPD.CONTROLPERIODDEFINITION_ID
+             AND CPD.CALENDARPARTDEFINITION_ID = CALPD.CALENDARPARTDEFINITION_ID
+             AND CP.CALENDARPART_ID = CALP.CALENDARPART_ID
+             AND CALP.CALENDAR_ID = CAL.CALENDAR_ID
+             AND CPD.ACCOUNTINGCOMPANY = B.BUSINESSASSOCIATEHEADER_ID
+             AND CPD.CONTROLPERIODTYPE = -5002929
+             AND CP.STATUS = '-5002926'
+    AND B.SHORTNAME = V_ELEMENT;  ---LEGAL ENTITY PARAMETER
+
+           IF V_LE_OPEN = 0 THEN
+
+                 INSERT INTO ATMOS_AP_ERRORS VALUES
+         (NULL,
+                              V_USER_SESSION_ID,
+                              V_ELEMENT,
+                              NULL,
+         NULL,
+         NULL,
+         'NO OPEN PERIOD FOR LEGAL ENTITY: '||V_ELEMENT||' IN ALIGNE',
+         V_PROCESS,
+                              SYSDATE);
+
+
+        INSERT INTO ATMOS_AP_GL_AUDIT VALUES
+      (SYSDATE,
+      V_USERNAME,
+      V_PROCESS,
+      V_METHOD,
+      V_ELEMENT,
+      'AP');
+
+    V_RETURN_ERROR := 2;
+
+ SendEmail('AP',V_PROCESS,V_METHOD,V_ELEMENT,V_RETURN_ERROR);
+
+   RETURN;
+
+
+
+
+
+         ELSIF V_LE_OPEN > 1 THEN
+
+                 INSERT INTO ATMOS_AP_ERRORS VALUES
+         (NULL,
+                              V_USER_SESSION_ID,
+                              V_ELEMENT,
+                              NULL,
+         NULL,
+         NULL,
+         'LEGAL ENTITY: '||V_ELEMENT||' HAS MORE THAN ONE OPEN PERIOD IN ALIGNE',
+         V_PROCESS,
+                              SYSDATE);
+
+      INSERT INTO ATMOS_AP_GL_AUDIT VALUES
+      (SYSDATE,
+      V_USERNAME,
+      V_PROCESS,
+      V_METHOD,
+      V_ELEMENT,
+      'AP');
+
+    V_RETURN_ERROR := 2;
+
+ SendEmail('AP',V_PROCESS,V_METHOD,V_ELEMENT,V_RETURN_ERROR);
+
+   RETURN;
+
+
+
+
+         END IF;
+
+
+      ------------------------------------------------------------------------------------------
+       --LEGAL ENTITY HAS OPEN PERIOD EQUAL TO OPEN PERIOD IN ORACLE
+
+       SELECT COUNT(CALP.BEGDATE)
+       INTO V_ORCL_OPEN
+       FROM CONTROLPERIOD CP,
+           CONTROLPERIODDEFINITION CPD,
+           CALENDARPARTDEFINITION CALPD,
+           CALENDARPART CALP,
+           CALENDAR CAL,
+     BUSINESSASSOCIATE B
+         WHERE CP.CONTROLPERIODDEFINITION_ID = CPD.CONTROLPERIODDEFINITION_ID
+             AND CPD.CALENDARPARTDEFINITION_ID = CALPD.CALENDARPARTDEFINITION_ID
+             AND CP.CALENDARPART_ID = CALP.CALENDARPART_ID
+             AND CALP.CALENDAR_ID = CAL.CALENDAR_ID
+             AND CPD.ACCOUNTINGCOMPANY = B.BUSINESSASSOCIATEHEADER_ID
+             AND CPD.CONTROLPERIODTYPE = -5002929
+             AND CP.STATUS = '-5002926'
+    AND B.SHORTNAME = V_ELEMENT ---LEGAL ENTITY PARAMETER
+            AND CALP.BEGDATE IN (SELECT START_DATE
+                                 FROM APPS.AT_VALID_PERIODS_V@ORACLEAP
+                     WHERE APPLICATION_NAME = 'Oracle Payables');
+
+
+        IF V_ORCL_OPEN = 0 THEN
+
+                INSERT INTO ATMOS_AP_ERRORS VALUES
+                  (NULL,
+                              V_USER_SESSION_ID,
+                              V_ELEMENT,
+                              NULL,
+                NULL,
+                NULL,
+                'LEGAL ENTITY: '||V_ELEMENT||' OPEN PERIOD DOES NOT MATCH ORACLE OPEN PERIOD',
+                V_PROCESS,
+                              SYSDATE);
+
+
+
+   INSERT INTO ATMOS_AP_GL_AUDIT VALUES
+        (SYSDATE,
+        V_USERNAME,
+        V_PROCESS,
+        V_METHOD,
+        V_ELEMENT,
+        'AP');
+
+      V_RETURN_ERROR := 2;
+
+   SendEmail('AP',V_PROCESS,V_METHOD,V_ELEMENT,V_RETURN_ERROR);
+
+     RETURN;
+
+
+
+
+
+       END IF;
+
+
+
+    -------------------------------------------------------------------------------
+
+         --INSERT HEADER RECORDS BASED ON LEGAL ENTITY
+
+       IF V_PROCESS = 'V' THEN ---VALIDATION PROCESS FOR LEGAL ENTITY
+
+
+
+
+    DELETE
+    FROM ATMOS_AP_STAGE APS
+    WHERE APS.PROCESS = 'V'
+       AND APS.LEGAL_ENTITY = V_ELEMENT;
+
+
+    DELETE
+    FROM ATMOS_AP_DETAIL_STAGE ADS
+    WHERE PROCESS = 'V'
+       AND ADS.LEGAL_ENTITY = V_ELEMENT;
+
+
+
+    /*DELETE
+    FROM ATMOS_AP_ERRORS AAE
+    WHERE (PROCESS = 'V'
+       AND AAE.LEGAL_ENTITY = V_ELEMENT) OR (PROCESS = 'V'
+       AND AAE.LEGAL_ENTITY IS NULL);  */
+
+
+         INSERT INTO ATMOS_AP_HEADER_TEMP
+                  SELECT DISTINCT ALS.ALIASVALUE1 VENDOR_ID,
+      CASE WHEN UPPER(C.EXTERNALSTATEMENTNUMBER) = 'ATMOS' THEN
+             STMTIDENTIFIER
+        WHEN C.EXTERNALSTATEMENTNUMBER IS NULL AND LE.SHORTNAME = 'GS-MdTx' THEN
+            STMT.STMTIDENTIFIER
+        ELSE C.EXTERNALSTATEMENTNUMBER
+        END SUPPLIER_INVOICE,
+                    --NVL(CMENT.COMMENTTEXT,STMT.STMTIDENTIFIER) SUPPLIER_INVOICE,
+            --STMT.STMTDUEDATE PAYMENT_DATE,
+                 STMT.STMTDATE INVOICE_DATE,
+                 C.ACCOUNTINGPERIOD ACCOUNTINGPERIOD,
+                 ACCT.NAME VENDOR_SITE_CODE,
+                 STMT.STMTTOTAL STATEMENT_TOTAL,
+                 PM.TERM PAYMENT_METHOD,
+                 NULL,--U.USER_CODE FIRST_APPROVER,
+                 STMT.STMTDUEDATE PAYMENT_DATE,
+                 --STMT.STMTDATE INVOICE_DATE,
+                 BA.LEGALNAME COUNTERPARTY, --COUNTERPARTY MUST BE COUNTERPARTY
+                 LE.SHORTNAME LEGAL_ENTITY,
+                          STMT.STMTIDENTIFIER INVOICE_NUMBER,
+                 STMT.STATEMENT_ID STATEMENT_ID,
+              STMT.STMTSTATUS
+               FROM
+                        STATEMENT STMT
+                     LEFT OUTER JOIN (SELECT * FROM ALIAS WHERE ALIASDEFINITION_ID = -44) ALS ON STMT.BUSINESSASSOCIATE = ALS.ALIASOBJECTID
+                     LEFT OUTER JOIN CHARGE C ON STMT.STATEMENT_ID = C.STATEMENTID
+                     JOIN STATEMENTACCOUNT STMTACCT ON STMT.STATEMENTACCOUNT_ID = STMTACCT.STATEMENTACCOUNT_ID
+                     JOIN ACCOUNT ACCT ON ACCT.ACCOUNT_ID = STMTACCT.BUSINESSASSOCIATEACCOUNT
+                     JOIN STATEMENTACCOUNTDETAIL STMTACCTDET ON STMTACCT.STATEMENTACCOUNT_ID = STMTACCTDET.STATEMENTACCOUNT_ID
+                     JOIN BUSINESSASSOCIATE LE ON LE.BUSINESSASSOCIATEHEADER_ID = STMT.ACCOUNTINGCOMPANY
+                     JOIN BUSINESSASSOCIATE BA ON BA.BUSINESSASSOCIATEHEADER_ID = STMT.BUSINESSASSOCIATE
+                     JOIN TERM PM ON PM.TERM_ID = STMTACCTDET.PAYMENTMETHOD
+              --JOIN ACCTGSTATUSCHANGEAUDIT AA ON AA.TOOBJECTID = STMT.STATEMENT_ID
+              --JOIN USERS U ON U.ASPUSER_ID = AA.LASTUPDATEUSER
+             WHERE STMT.STMTSTATUS = '1810' --SETTLEMENT
+               AND (BA.BEGDATE <= STMT.STMTDATE AND BA.ENDDATE > STMT.STMTDATE)
+             AND BA.DISPLAYFLAG = 1
+                 AND STMT.STMTDATE BETWEEN LE.BEGDATE AND LE.ENDDATE
+         AND C.BUYSELLIND = '-5000068'
+          AND ((C.TRANSACTIONCODE NOT IN ('-5002320','-5002318','-5001760','-5002080','-5001764')) OR (C.TRANSACTIONCODE = '-5001764' AND C.PRICECOMPONENT_ID IN (1183,1187,1230,1200)))  --STORAGE VALUATION,VALUATION,INVENTORY,SALE
+          AND LE.SHORTNAME = V_ELEMENT
+          AND C.POSTEDDATE IS NULL;
+
+      V_HDR_CHK := SQL%ROWCOUNT;
+
+ --DBMS_OUTPUT.PUT_LINE('FIRST HEADER CHECK: '|| V_HDR_CHK);
+
+           IF V_HDR_CHK = 0 THEN
+
+     INSERT INTO ATMOS_AP_ERRORS VALUES
+               (NULL,
+                   V_USER_SESSION_ID,
+                   V_ELEMENT,
+                   NULL,
+               NULL,
+               NULL,
+                                   'NO STATEMENT RECORDS FOR LEGAL ENTITY: '||V_ELEMENT,
+           V_PROCESS,
+                                   SYSDATE);
+
+    INSERT INTO ATMOS_AP_GL_AUDIT VALUES
+        (SYSDATE,
+        V_USERNAME,
+        V_PROCESS,
+        V_METHOD,
+        V_ELEMENT,
+        'AP');
+
+      V_RETURN_ERROR := 2;
+
+   SendEmail('AP',V_PROCESS,V_METHOD,V_ELEMENT,V_RETURN_ERROR);
+
+   RETURN;
+
+
+           END IF;
+
+        ELSE  --- FINAL OR PRELIMINARY PROCESS FOR LEGAL ENTITY
+
+           DELETE
+        FROM ATMOS_AP_STAGE APS
+        WHERE APS.PROCESS IN ('P','F')
+              AND APS.LEGAL_ENTITY = V_ELEMENT;
+
+       DELETE
+       FROM ATMOS_AP_DETAIL_STAGE ADS
+       WHERE PROCESS IN ('P','F')
+          AND ADS.LEGAL_ENTITY = V_ELEMENT;
+
+       /*DELETE
+       FROM ATMOS_AP_ERRORS AAE
+       WHERE (PROCESS IN ('P','F')
+          AND AAE.LEGAL_ENTITY = V_ELEMENT) OR (PROCESS IN ('P','F')
+          AND AAE.LEGAL_ENTITY IS NULL);*/
+
+
+           INSERT INTO ATMOS_AP_HEADER_TEMP
+                  SELECT DISTINCT ALS.ALIASVALUE1 VENDOR_ID,
+      CASE WHEN UPPER(C.EXTERNALSTATEMENTNUMBER) = 'ATMOS' THEN
+             STMTIDENTIFIER
+        WHEN C.EXTERNALSTATEMENTNUMBER IS NULL AND LE.SHORTNAME = 'GS-MdTx' THEN
+            STMT.STMTIDENTIFIER
+        ELSE C.EXTERNALSTATEMENTNUMBER
+        END SUPPLIER_INVOICE,
+                    --NVL(CMENT.COMMENTTEXT,STMT.STMTIDENTIFIER) SUPPLIER_INVOICE,
+            --STMT.STMTDUEDATE INVOICE_NUMBER,
+                 STMT.STMTDATE INVOICE_DATE,
+                 C.ACCOUNTINGPERIOD ACCOUNTINGPERIOD,
+                 ACCT.NAME VENDOR_SITE_CODE,
+                 STMT.STMTTOTAL STATEMENT_TOTAL,
+                 PM.TERM PAYMENT_METHOD,
+                 U.USERID FIRST_APPROVER,
+                 STMT.STMTDUEDATE PAYMENT_DATE,
+                 --STMT.STMTDATE INVOICE_DATE,
+                 BA.LEGALNAME COUNTERPARTY,
+                 LE.SHORTNAME LEGAL_ENTITY,
+                  STMT.STMTIDENTIFIER INVOICE_NUMBER,
+                 STMT.STATEMENT_ID STATEMENT_ID,
+              STMT.STMTSTATUS
+               FROM
+                        STATEMENT STMT
+                     LEFT OUTER JOIN (SELECT * FROM ALIAS WHERE ALIASDEFINITION_ID = -44) ALS ON STMT.BUSINESSASSOCIATE = ALS.ALIASOBJECTID
+                     LEFT OUTER JOIN CHARGE C ON STMT.STATEMENT_ID = C.STATEMENTID
+                     JOIN STATEMENTACCOUNT STMTACCT ON STMT.STATEMENTACCOUNT_ID = STMTACCT.STATEMENTACCOUNT_ID
+                     JOIN ACCOUNT ACCT ON ACCT.ACCOUNT_ID = STMTACCT.BUSINESSASSOCIATEACCOUNT
+                     JOIN STATEMENTACCOUNTDETAIL STMTACCTDET ON STMTACCT.STATEMENTACCOUNT_ID = STMTACCTDET.STATEMENTACCOUNT_ID
+                     JOIN BUSINESSASSOCIATE LE ON LE.BUSINESSASSOCIATEHEADER_ID = STMT.ACCOUNTINGCOMPANY
+                     JOIN BUSINESSASSOCIATE BA ON BA.BUSINESSASSOCIATEHEADER_ID = STMT.BUSINESSASSOCIATE
+                     JOIN TERM PM ON PM.TERM_ID = STMTACCTDET.PAYMENTMETHOD
+              JOIN ACCTGSTATUSCHANGEAUDIT AA ON AA.TOOBJECTID = STMT.STATEMENT_ID
+              JOIN aspuser U ON U.ASPUSER_ID = AA.LASTUPDATEUSER
+              JOIN (SELECT DISTINCT CPD.ACCOUNTINGCOMPANY,
+                      CALP.BEGDATE
+                             FROM CONTROLPERIOD CP,
+                         CONTROLPERIODDEFINITION CPD,
+                         CALENDARPARTDEFINITION CALPD,
+                         CALENDARPART CALP,
+                         CALENDAR CAL,
+       BUSINESSASSOCIATE B
+                      WHERE CP.CONTROLPERIODDEFINITION_ID = CPD.CONTROLPERIODDEFINITION_ID
+                              AND CPD.CALENDARPARTDEFINITION_ID = CALPD.CALENDARPARTDEFINITION_ID
+                           AND CP.CALENDARPART_ID = CALP.CALENDARPART_ID
+                           AND CALP.CALENDAR_ID = CAL.CALENDAR_ID
+                           AND CPD.CONTROLPERIODTYPE = '-5002929'
+                           AND CP.STATUS = '-5002926'
+                        AND CPD.ACCOUNTINGCOMPANY = B.BUSINESSASSOCIATEHEADER_ID
+           AND B.SHORTNAME = V_ELEMENT) OP_PD ON STMT.ACCOUNTINGCOMPANY = OP_PD.ACCOUNTINGCOMPANY
+                WHERE STMT.STMTSTATUS ='-16000028'
+                 AND (BA.BEGDATE <= STMT.STMTDATE AND BA.ENDDATE > STMT.STMTDATE)
+             AND BA.DISPLAYFLAG = 1
+                 AND STMT.STMTDATE BETWEEN LE.BEGDATE AND LE.ENDDATE
+                 AND AA.TOSTATUS = '-16000028'
+                 AND C.ACCOUNTINGPERIOD = OP_PD.BEGDATE
+                 AND C.BUYSELLIND = '-5000068'
+      AND ((C.TRANSACTIONCODE NOT IN ('-5002320','-5002318','-5001760','-5002080','-5001764')) OR (C.TRANSACTIONCODE = '-5001764' AND C.PRICECOMPONENT_ID IN (1183,1187,1230,1200)))  --STORAGE VALUATION,VALUATION,INVENTORY,SALE
+            AND C.POSTEDDATE IS NULL;
+         --AND STMT.STATEMENT_ID = 3584;
+
+      V_HDR_CHK := SQL%ROWCOUNT;
+
+ --DBMS_OUTPUT.PUT_LINE('RECORDS IN HEADER: '||V_HDR_CHK);
+
+           IF V_HDR_CHK = 0 THEN
+
+                     INSERT INTO ATMOS_AP_ERRORS VALUES
+          (NULL,
+                                   V_USER_SESSION_ID,
+                                   NULL,
+                                   NULL,
+          NULL,
+          NULL,
+                                   'NO STATEMENT RECORDS FOR LEGAL ENTITY: '||V_ELEMENT,
+           V_PROCESS,
+                                   SYSDATE);
+
+
+    INSERT INTO ATMOS_AP_GL_AUDIT VALUES
+        (SYSDATE,
+        V_USERNAME,
+        V_PROCESS,
+        V_METHOD,
+        V_ELEMENT,
+        'AP');
+
+      V_RETURN_ERROR := 2;
+
+   SendEmail('AP',V_PROCESS,V_METHOD,V_ELEMENT,V_RETURN_ERROR);
+
+      RETURN;
+
+           END IF;
+     END IF;
+ END IF;
+-----------------------------------------------------------------------------------------
+
+ --DBMS_OUTPUT.PUT_LINE('HAS ACCESS TO EVERYTHING');
+
+--END IF;
+
+--******************************************************************************************
+   FOR V IN VENDORCURSOR LOOP
+
+           V_VENDOR_ERROR :=0;
+
+  IF V.VENDOR_ID IS NULL THEN
+
+           INSERT INTO ATMOS_AP_ERRORS VALUES
+                    (NULL,
+               V_USER_SESSION_ID,
+               V.LEGAL_ENTITY,
+            V.SUPPLIER_INVOICE,
+               V.STMTIDENTIFIER,
+            V.STATEMENT_ID,
+            'NO VENDOR NUMBER IS POPULATED FOR STATEMENT: '||V.STMTIDENTIFIER,
+            V_PROCESS,
+            SYSDATE);
+
+          V_VENDOR_ERROR := V_VENDOR_ERROR + 1;
+
+
+        ELSIF V.VENDOR_SITE_CODE IS NULL THEN
+
+            INSERT INTO ATMOS_AP_ERRORS VALUES
+                    (NULL,
+               V_USER_SESSION_ID,
+               V.LEGAL_ENTITY,
+               V.SUPPLIER_INVOICE,
+               V.STMTIDENTIFIER,
+            V.STATEMENT_ID,
+            'NO VENDOR SITE CODE IS POPULATED FOR STATEMENT: '||V.STMTIDENTIFIER,
+            V_PROCESS,
+            SYSDATE);
+
+          V_VENDOR_ERROR := V_VENDOR_ERROR + 1;
+
+    ELSIF V.SUPPLIER_INVOICE IS NULL THEN
+
+           INSERT INTO ATMOS_AP_ERRORS VALUES
+                    (NULL,
+               V_USER_SESSION_ID,
+               V.LEGAL_ENTITY,
+               V.SUPPLIER_INVOICE,
+               V.STMTIDENTIFIER,
+            V.STATEMENT_ID,
+            '3RD PARTY INVOICE NOT POPULATED FOR STATEMENT:'||V.STMTIDENTIFIER||', LEGAL ENTITY: '||V.LEGAL_ENTITY,
+            V_PROCESS,
+            SYSDATE);
+
+         V_VENDOR_ERROR := V_VENDOR_ERROR + 1;
+
+        END IF;   --END OF VENDOR NULL CHECK
+
+        IF V_VENDOR_ERROR > 0 THEN
+
+                  DELETE FROM ATMOS_AP_HEADER_TEMP
+                WHERE STATEMENT_ID = V.STATEMENT_ID;
+
+               GOTO END_VENDOR_LOOP;
+
+        ELSE
+               SELECT COUNT(*)
+               INTO V_VENDOR
+               FROM APPS.ATPO_VENDOR_SITES_V@ORACLEAP OV
+              WHERE OV.VENDOR_NUMBER = V.VENDOR_ID
+                 AND OV.VENDOR_SITE_CODE = V.VENDOR_SITE_CODE
+                AND SUBSTR(UPPER(OV.VENDOR_NAME),1,5) = SUBSTR(UPPER(V.COUNTERPARTY),1,5);
+
+           IF V_VENDOR = 0 THEN
+
+      INSERT INTO ATMOS_AP_ERRORS VALUES
+                    (NULL,
+               V_USER_SESSION_ID,   ---UNDELETE
+               V.LEGAL_ENTITY,
+               V.SUPPLIER_INVOICE,
+               V.STMTIDENTIFIER,
+            V.STATEMENT_ID,
+            'VENDOR NUMBER '||V.VENDOR_ID||' AND VENDOR_SITE_CODE '||V.VENDOR_SITE_CODE||' FOR COUNTERPARTY '||V.COUNTERPARTY||' DOES NOT MATCH ORACLE FOR STATEMENT '||V.STMTIDENTIFIER||' AND LEGAL ENTITY '||V.LEGAL_ENTITY,
+            V_PROCESS,
+            SYSDATE);
+
+                DELETE FROM ATMOS_AP_HEADER_TEMP
+                WHERE VENDOR_ID = V.VENDOR_ID
+          AND VENDOR_SITE_CODE = V.VENDOR_SITE_CODE
+          AND STMTIDENTIFIER = V.STMTIDENTIFIER;
+
+               GOTO END_VENDOR_LOOP;
+
+       ELSE
+               SELECT COUNT(*)
+               INTO V_VENDOR_PM
+               FROM APPS.ATPO_VENDOR_SITES_V@ORACLEAP OV
+              WHERE UPPER(OV.PAYMENT_METHOD_LOOKUP_CODE) = UPPER(V.PAYMENT_METHOD)
+        AND OV.VENDOR_NUMBER = V.VENDOR_ID
+                 AND OV.VENDOR_SITE_CODE = V.VENDOR_SITE_CODE;
+
+     IF V_VENDOR_PM = 0 THEN
+
+      INSERT INTO ATMOS_AP_ERRORS VALUES
+                    (NULL,
+               V_USER_SESSION_ID,   ---UNDELETE
+               V.LEGAL_ENTITY,
+               V.SUPPLIER_INVOICE,
+               V.STMTIDENTIFIER,
+            V.STATEMENT_ID,
+            'PAYMENT METHOD FOR COUNTERPARTY '||V.COUNTERPARTY||' DOES NOT MATCH ORACLE PAYMENT METHOD FOR STATEMENT '||V.STMTIDENTIFIER||' AND LEGAL ENTITY '||V.LEGAL_ENTITY,
+            V_PROCESS,
+            SYSDATE);
+
+                DELETE FROM ATMOS_AP_HEADER_TEMP
+                WHERE VENDOR_ID = V.VENDOR_ID
+          AND VENDOR_SITE_CODE = V.VENDOR_SITE_CODE
+          AND STMTIDENTIFIER = V.STMTIDENTIFIER;
+
+               GOTO END_VENDOR_LOOP;
+
+    END IF;  --V_VENDOR_PM
+
+          END IF; --V_VENDOR = 0
+
+        END IF; -- V_VENDOR_ERROR > 0
+
+       SELECT COUNT(*)
+    INTO V_DUPS
+    FROM ATMOS.ATAP_INVOICES@ORACLEAP AP
+    WHERE AP.SUPPLIER_NUMBER = V.VENDOR_ID
+      AND AP.INVOICE_NUM = V.SUPPLIER_INVOICE;
+
+   SELECT COUNT(*)
+   INTO V_DUPS2
+   FROM AP.AP_INVOICES_ALL@ORACLEAP I,
+        APPS.PO_VENDORS@ORACLEAP VE
+   WHERE VE.VENDOR_ID = I.VENDOR_ID
+   AND I.INVOICE_NUM =V.SUPPLIER_INVOICE
+   AND VE.SEGMENT1 = V.VENDOR_ID;
+
+      IF V_DUPS > 0 OR V_DUPS2 > 0 THEN
+
+      INSERT INTO ATMOS_AP_ERRORS VALUES
+                    (NULL,
+               V_USER_SESSION_ID,
+               V.LEGAL_ENTITY,
+               V.SUPPLIER_INVOICE,
+               V.STMTIDENTIFIER,
+            V.STATEMENT_ID,
+            'VENDOR NUMBER: '||V.VENDOR_ID||' ,EXTERNAL INVOICE NUMBER: '||V.SUPPLIER_INVOICE||', AND ALIGNE STATEMENT NUMBER: '||V.STMTIDENTIFIER||'  ALREADY EXISTS IN ORACLE',
+            V_PROCESS,
+            SYSDATE);
+
+      DELETE FROM ATMOS_AP_HEADER_TEMP AH
+      WHERE AH.VENDOR_ID = V.VENDOR_ID
+      AND AH.SUPPLIER_INVOICE = V.SUPPLIER_INVOICE
+      AND STMTIDENTIFIER = V.STMTIDENTIFIER;
+
+     GOTO END_VENDOR_LOOP;
+   END IF;
+
+        SELECT COUNT(*)
+     INTO V_DUP_ESN
+     FROM ATMOS_AP_HEADER_TEMP AH
+     WHERE AH.STATEMENT_ID = V.STATEMENT_ID;
+
+   IF V_DUP_ESN > 1 THEN
+
+     INSERT INTO ATMOS_AP_ERRORS VALUES
+                    (NULL,
+               V_USER_SESSION_ID,
+               V.LEGAL_ENTITY,
+               V.SUPPLIER_INVOICE,
+               V.STMTIDENTIFIER,
+            V.STATEMENT_ID,
+            'MORE THAN ONE EXTERNAL STATEMENT NUMBER EXISTS FOR STATEMENT:'||V.STMTIDENTIFIER||' FOR LEGAL ENTITY '||V.LEGAL_ENTITY,
+            V_PROCESS,
+            SYSDATE);
+
+       DELETE FROM ATMOS_AP_HEADER_TEMP AH
+         WHERE AH.STATEMENT_ID = V.STATEMENT_ID;
+
+         GOTO END_VENDOR_LOOP;
+       END IF;
+
+--********************ADD CHECK IF EXTERNAL STATEMENT NUMBER HAS LEADING OR TRAILING SPACES**********************----
+
+  SELECT COUNT(*)
+     INTO V_SP_CHK
+     FROM ATMOS_AP_HEADER_TEMP AH
+     WHERE AH.STATEMENT_ID = V.STATEMENT_ID
+  AND (SUPPLIER_INVOICE LIKE '% ' or SUPPLIER_INVOICE LIKE ' %');
+
+   IF V_SP_CHK > 0 THEN
+
+     INSERT INTO ATMOS_AP_ERRORS VALUES
+                    (NULL,
+               V_USER_SESSION_ID,
+               V.LEGAL_ENTITY,
+               V.SUPPLIER_INVOICE,
+               V.STMTIDENTIFIER,
+            V.STATEMENT_ID,
+            'THE EXTERNAL INVOICE NUMBER FOR STATEMENT:'||V.STMTIDENTIFIER||' FOR LEGAL ENTITY '||V.LEGAL_ENTITY||' HAS SPACES PRESENT',
+            V_PROCESS,
+            SYSDATE);
+
+       DELETE FROM ATMOS_AP_HEADER_TEMP AH
+         WHERE AH.STATEMENT_ID = V.STATEMENT_ID;
+
+         GOTO END_VENDOR_LOOP;
+       END IF;
+
+--*****************END OF SPACE CHECK 11-27************************************************************----
+
+
+        SELECT COUNT(DISTINCT BUYSELLIND)
+     INTO V_SELL_CHECK
+     FROM CHARGE C
+     WHERE C.STATEMENTID = V.STATEMENT_ID;
+
+   IF V_SELL_CHECK > 1 THEN
+
+     INSERT INTO ATMOS_AP_ERRORS VALUES
+                    (NULL,
+               V_USER_SESSION_ID,
+               V.LEGAL_ENTITY,
+               V.SUPPLIER_INVOICE,
+               V.STMTIDENTIFIER,
+            V.STATEMENT_ID,
+            'SALE CHARGES EXIST ON STATEMENT:'||V.STMTIDENTIFIER||' FOR LEGAL ENTITY '||V.LEGAL_ENTITY,
+            V_PROCESS,
+            SYSDATE);
+
+       DELETE FROM ATMOS_AP_HEADER_TEMP AH
+         WHERE AH.STATEMENT_ID = V.STATEMENT_ID;
+
+         GOTO END_VENDOR_LOOP;
+       END IF;
+
+
+ <<END_VENDOR_LOOP>>
+ NULL;
+
+ END LOOP; -- LOOP VENDOR
+
+  --DBMS_OUTPUT.PUT_LINE('I got here END LOOP:');
+
+   V_HEADER_ROWCOUNT := 0;
+
+   SELECT COUNT(*)
+   INTO V_HEADER_ROWCOUNT
+   FROM ATMOS_AP_HEADER_TEMP;
+
+   -- DBMS_OUTPUT.PUT_LINE('V_HEADERCOUNT'||V_HEADER_ROWCOUNT);
+
+   IF V_HEADER_ROWCOUNT = 0 THEN
+
+
+         IF V_PROCESS = 'V' THEN --VALIDATION PROCESS
+       IF V_METHOD = 'D' THEN -- FOR DIVISION
+
+
+--RTC1
+       --INVALID RECORDS
+       UPDATE STATEMENT
+       SET STMTSTATUS = '1812',
+        LASTUPDATEUSER = (SELECT MAX(U.ASPUSER_ID)
+           FROM BUSINESSASSOCIATE BA,
+                     SECUREDOBJECTRIGHT SOR,
+                    aspuser U,
+
+	IDP.CSUSER CU,	               --CRD.CSUSER CU,
+        IDP.CSLOGIN CLOG, 	--CRD.CSLOGIN CLOG,
+     	CRD.ALIGNEUSER AU,	       
+      CRD.USERGROUPUSER UGU
+              WHERE SOR.OWNEROBJECTTYPE = -206
+                       AND SOR.SECUREDOBJECTTYPE = -201
+                      AND SOR.SECUREDOBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                      AND SOR.OWNEROBJECTID =U.ASPUSER_ID
+                      AND U.ACTIVEFLAG = 1
+          AND BA.DISPLAYFLAG = 1
+                      AND BA.BUSINESSASSOCIATEHEADER_ID = ACCOUNTINGCOMPANY
+             AND CU.EXTERNALID = V_USERNAME --USERNAMR PARAMETER ---***********
+             AND CU.ID = CLOG.CSUSERID
+
+            AND CLOG.LOGINNAME = AU.LOGINNAME             --AND CLOG.LOGINNAME = U.USERID
+	    AND AU.LOGINNAME = U.USERID --new 
+
+    AND UGU.CSUSER_ID = AU.ALIGNEUSERID	--AND UGU.CSUSER_ID = CLOG.CSUSERID
+    AND UGU.USERGROUP_ID = 1030)
+       WHERE STATEMENT_ID IN (SELECT DISTINCT STATEMENT_ID
+                              FROM ATMOS_AP_ERRORS APS
+                     WHERE APS.PROCESS = 'V'
+                      AND APS.LEGAL_ENTITY IN (SELECT DISTINCT BA.SHORTNAME
+                                              FROM GROUPNAME GN,
+                                               GROUPMEMBER GM,
+                                             BUSINESSASSOCIATE BA
+                                        WHERE GROUPDEFINITION_ID = 1103
+                                             AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                                            AND GM.MEMBEROBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                                          AND GN.DISPLAYFLAG = 1
+                                         AND GN.SHORTNAME = V_ELEMENT));
+
+   ELSIF V_METHOD = 'A' THEN
+
+--RTC1
+           UPDATE STATEMENT
+          SET STMTSTATUS = '1812',--CHANGE STATUS TO PENDING CORRECTION
+        LASTUPDATEUSER = (SELECT MAX(U.ASPUSER_ID)
+           FROM BUSINESSASSOCIATE BA,
+                     SECUREDOBJECTRIGHT SOR,
+                    aspuser U,
+
+	   IDP.CSUSER CU,           --CRD.CSUSER CU,
+     CRD.ALIGNEUSER AU,	   
+               IDP.CSLOGIN CLOG, 	--CRD.CSLOGIN CLOG,
+      CRD.USERGROUPUSER UGU
+              WHERE SOR.OWNEROBJECTTYPE = -206
+                       AND SOR.SECUREDOBJECTTYPE = -201
+                      AND SOR.SECUREDOBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                      AND SOR.OWNEROBJECTID =U.ASPUSER_ID
+                      AND U.ACTIVEFLAG = 1
+          AND BA.DISPLAYFLAG = 1
+                      AND BA.BUSINESSASSOCIATEHEADER_ID = ACCOUNTINGCOMPANY
+             AND CU.EXTERNALID = V_USERNAME --USERNAMR PARAMETER ---***********
+             AND CU.ID = CLOG.CSUSERID
+
+            AND CLOG.LOGINNAME = AU.LOGINNAME             --AND CLOG.LOGINNAME = U.USERID
+	    AND AU.LOGINNAME = U.USERID --new 
+
+    AND UGU.CSUSER_ID = AU.ALIGNEUSERID	--AND UGU.CSUSER_ID = CLOG.CSUSERID
+    AND UGU.USERGROUP_ID = 1030)
+          WHERE STATEMENT_ID IN (SELECT DISTINCT STATEMENT_ID
+                                FROM ATMOS_AP_ERRORS APS
+                       WHERE APS.PROCESS = 'V'
+                        AND APS.LEGAL_ENTITY <> 'GS-MdTx');
+
+    ELSE --VALIDATION PROCESS BY LEGAL ENTITY
+
+--RTC1
+           UPDATE STATEMENT
+          SET STMTSTATUS = '1812',
+       LASTUPDATEUSER = (SELECT MAX(U.ASPUSER_ID)
+           FROM BUSINESSASSOCIATE BA,
+                     SECUREDOBJECTRIGHT SOR,
+                    aspuser U,
+
+	    IDP.CSUSER CU,           --CRD.CSUSER CU,
+               IDP.CSLOGIN CLOG, 	--CRD.CSLOGIN CLOG,
+     CRD.ALIGNEUSER AU,	       
+      CRD.USERGROUPUSER UGU
+              WHERE SOR.OWNEROBJECTTYPE = -206
+                       AND SOR.SECUREDOBJECTTYPE = -201
+                      AND SOR.SECUREDOBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                      AND SOR.OWNEROBJECTID =U.ASPUSER_ID
+                      AND U.ACTIVEFLAG = 1
+          AND BA.DISPLAYFLAG = 1
+                      AND BA.BUSINESSASSOCIATEHEADER_ID = ACCOUNTINGCOMPANY
+             AND CU.EXTERNALID = V_USERNAME --USERNAMR PARAMETER ---***********
+             AND CU.ID = CLOG.CSUSERID
+
+
+	       AND CLOG.LOGINNAME = AU.LOGINNAME             --AND CLOG.LOGINNAME = U.USERID
+	       AND AU.LOGINNAME = U.USERID --new 
+
+    AND UGU.CSUSER_ID = AU.ALIGNEUSERID	--AND UGU.CSUSER_ID = CLOG.CSUSERID
+    AND UGU.USERGROUP_ID = 1030)
+          WHERE STATEMENT_ID IN (SELECT DISTINCT STATEMENT_ID
+                                FROM ATMOS_AP_ERRORS APS
+                       WHERE APS.PROCESS = 'V'
+                        AND APS.LEGAL_ENTITY = V_ELEMENT);
+ END IF;
+ END IF;
+
+ --DBMS_OUTPUT.PUT_LINE('I got here tammy:');
+
+       INSERT INTO ATMOS_AP_ERRORS VALUES
+                    (NULL,
+               V_USER_SESSION_ID,
+               NULL,
+               NULL,
+            NULL,
+            NULL,
+            'NO VALID STATEMENT RECORDS FOR '||V_ELEMENT,
+            V_PROCESS,
+            SYSDATE);
+
+
+    INSERT INTO ATMOS_AP_GL_AUDIT VALUES
+        (SYSDATE,
+        V_USERNAME,
+        V_PROCESS,
+        V_METHOD,
+        V_ELEMENT,
+        'AP');
+
+      V_RETURN_ERROR := 2;
+
+   -- DBMS_OUTPUT.PUT_LINE('I got here tammy23:');
+
+
+   SendEmail('AP',V_PROCESS,V_METHOD,V_ELEMENT,V_RETURN_ERROR);
+   --ATMOS_INVALIDATE_TOPLINK_CACHE('STATEMENT',V_SERVLET_RESP);
+
+   RETURN;
+
+     -- CALL EMAIL PROCEDURE
+          --INSERT IN AUDIT TABLE
+          --RETURN; END PROCESS
+   END IF;
+
+
+ --DELETE FROM AP_DETAIL_TEMP; -- ADD LEGALENTITY
+
+ FOR H IN HEADERCURSOR LOOP
+
+
+  V_DETAIL_ROWCOUNT := 0;
+
+ --PURCHASE CHARGE BASED ON A POINT
+
+       INSERT INTO ATMOS_AP_DETAIL_TEMP
+    SELECT DISTINCT A.ALIASVALUE1,
+          CASE WHEN UPPER(C.EXTERNALSTATEMENTNUMBER) = 'ATMOS' THEN
+                             STMTIDENTIFIER
+                   WHEN C.EXTERNALSTATEMENTNUMBER IS NULL AND LE.SHORTNAME = 'GS-MdTx' THEN
+                      STMT.STMTIDENTIFIER
+                   ELSE C.EXTERNALSTATEMENTNUMBER
+                   END SUPPLIER_INVOICE,
+       STMT.STMTIDENTIFIER,
+       C.STATEMENTID STATEMENT_ID,
+       C.STMTAMOUNT AMOUNT,
+       NULL,
+       SUBSTR(CA.GLACCOUNT,1,3) DR_COMPANY,
+       SUBSTR(CA.GLACCOUNT,5,4) DR_COST_COMPANY,
+       SUBSTR(CA.GLACCOUNT,10,4) DR_ACCOUNT,
+       SUBSTR(CA.GLACCOUNT,15,5) DR_SUB_ACCOUNT,
+       SUBSTR(CA.GLACCOUNT,21,6) DR_SERVICE_AREA,
+       SUBSTR(CA.GLACCOUNT,28,4) FUTURE,
+       C.ACCOUNTINGPERIOD,
+       LE.SHORTNAME,
+       CP.LEGALNAME,
+       P.LEGALNAME,
+       P.SHORTNAME,
+       DC.COMPONENTNAME,
+       DAL.SHORTNAME CONTRACT,
+       C.PRODUCTIONPERIOD,
+       C.STMTDISPLAYQUANTITY MMBTU,
+       C.PRICE,
+       C.RELATEDCHARGEID,
+       C.DESCRIPTION,
+       C.CHARGE_ID,
+    SUBSTR(DACCT.GLACCOUNT,1,3) DEB_COMPANY,
+       SUBSTR(DACCT.GLACCOUNT,5,4) DEB_COST_COMPANY,
+       SUBSTR(DACCT.GLACCOUNT,10,4) DEB_ACCOUNT,
+       SUBSTR(DACCT.GLACCOUNT,15,5) DEB_SUB_ACCOUNT,
+       SUBSTR(DACCT.GLACCOUNT,21,6) DEB_SERVICE_AREA,
+       SUBSTR(DACCT.GLACCOUNT,28,4) DEB_FUTURE,
+    SUBSTR(CACCT.GLACCOUNT,1,3) CRED_COMPANY,
+       SUBSTR(CACCT.GLACCOUNT,5,4) CRED_COST_COMPANY,
+       SUBSTR(CACCT.GLACCOUNT,10,4) CRED_ACCOUNT,
+       SUBSTR(CACCT.GLACCOUNT,15,5) CRED_SUB_ACCOUNT,
+       SUBSTR(CACCT.GLACCOUNT,21,6) CRED_SERVICE_AREA,
+       SUBSTR(CACCT.GLACCOUNT,28,4) CRED_FUTURE       
+  FROM  CHARGE C,
+  CHARTOFACCOUNTS CA,                 	     
+  CHARTOFACCOUNTS DACCT, --DEBIT ASSIGN     
+  CHARTOFACCOUNTS CACCT, --CREDIT ASSIGN    
+        DEALCOMPONENT DC,
+        DEAL DAL,
+        POINT P,
+       BUSINESSASSOCIATE LE,
+       BUSINESSASSOCIATE CP,
+       STATEMENT STMT,
+       ALIAS A
+,nucdba.ATMOS_CONTROL_PERIOD_LE_V ControlPeriod
+      WHERE C.ACCOUNTINGCOMPANY = CA.ACCOUNTINGCOMPANY (+)
+        AND CA.GLACCOUNTCATEGORY = 1789
+
+        --AND C.LASTUPDATEDATE BETWEEN CA.BEGDATE AND CA.ENDDATE   --rtc
+        AND 1 = CASE WHEN c.accountingperiod IS NOT NULL AND c.accountingperiod    BETWEEN CA.BEGDATE AND CA.ENDDATE THEN 1
+                     WHEN c.accountingperiod IS NULL     AND ControlPeriod.BEGDATE BETWEEN CA.BEGDATE AND CA.ENDDATE THEN 1
+        ELSE 0 END 
+
+  AND C.DEBITACCOUNT = DACCT.CHARTOFACCOUNTS_ID (+)
+
+        --AND C.LASTUPDATEDATE BETWEEN DACCT.BEGDATE AND DACCT.ENDDATE  --rtc  
+          AND 1 = CASE WHEN c.accountingperiod IS NOT NULL AND c.accountingperiod    BETWEEN DACCT.BEGDATE AND DACCT.ENDDATE THEN 1
+                      WHEN c.accountingperiod IS NULL      AND ControlPeriod.BEGDATE BETWEEN DACCT.BEGDATE AND DACCT.ENDDATE THEN 1
+        ELSE 0 END 
+
+  AND C.CREDITACCOUNT = CACCT.CHARTOFACCOUNTS_ID (+)      
+
+        --AND C.LASTUPDATEDATE BETWEEN CACCT.BEGDATE AND CACCT.ENDDATE  --rtc        
+        AND 1 = CASE WHEN c.accountingperiod IS NOT NULL AND c.accountingperiod    BETWEEN CACCT.BEGDATE AND CACCT.ENDDATE THEN 1
+                     WHEN c.accountingperiod IS NULL     AND ControlPeriod.BEGDATE BETWEEN CACCT.BEGDATE AND CACCT.ENDDATE THEN 1
+        ELSE 0 END 
+
+and ControlPeriod.leid = LE.BUSINESSASSOCIATEHEADER_ID (+)
+    and ControlPeriod.type='Accounting Period'
+    and ControlPeriod.status='Open'
+
+       AND C.AGGREGATIONLOCATIONOBJECTID = P.POINTHEADER_ID (+)
+        AND C.DEALCOMPONENTID= DC.DEALCOMPONENT_ID (+)
+        AND C.CONTRACTGROUP = DAL.DEALHEADER_ID (+)
+        AND C.STATEMENTID = H.STATEMENT_ID
+        AND C.ACCOUNTINGCOMPANY = LE.BUSINESSASSOCIATEHEADER_ID
+        AND C.BUSINESSASSOCIATE = CP.BUSINESSASSOCIATEHEADER_ID
+        AND C.STATEMENTID = STMT.STATEMENT_ID
+        AND C.BUSINESSASSOCIATE = A.ALIASOBJECTID
+        AND A.ALIASDEFINITION_ID = '-44'
+      AND C.TRANSACTIONCODE IN ('-5001759','-5002321')  --PURCHASE,IMBALANCE
+  AND C.BUYSELLIND = '-5000068' --BUY
+        AND LE.SHORTNAME = H.LEGAL_ENTITY
+        AND CP.LEGALNAME = H.COUNTERPARTY
+  AND (C.AGGREGATIONLOCATIONOBJECTTYPE <> '-371' OR C.AGGREGATIONLOCATIONOBJECTTYPE IS NULL) --GROUP
+  and (trunc(productionperiod) between trunc(p.begdate) and trunc(p.enddate)  or p.begdate is null)  --WT 5/1/2016 Check when point changes names
+     and (trunc(productionperiod) between trunc(CP.begdate) and trunc(CP.enddate)  or CP.begdate is null) --WT 5/1/2016 Check when Counterparty changes names
+
+  UNION ALL
+
+  --PURCHASE CHARGE BASED ON A GROUP
+
+   SELECT DISTINCT A.ALIASVALUE1,
+          CASE WHEN UPPER(C.EXTERNALSTATEMENTNUMBER) = 'ATMOS' THEN
+                             STMTIDENTIFIER
+                   WHEN C.EXTERNALSTATEMENTNUMBER IS NULL AND LE.SHORTNAME = 'GS-MdTx' THEN
+                      STMT.STMTIDENTIFIER
+                   ELSE C.EXTERNALSTATEMENTNUMBER
+                   END SUPPLIER_INVOICE,
+       STMT.STMTIDENTIFIER,
+       C.STATEMENTID STATEMENT_ID,
+       C.STMTAMOUNT AMOUNT,
+       NULL,
+       SUBSTR(CA.GLACCOUNT,1,3) DR_COMPANY,
+       SUBSTR(CA.GLACCOUNT,5,4) DR_COST_COMPANY,
+       SUBSTR(CA.GLACCOUNT,10,4) DR_ACCOUNT,
+       SUBSTR(CA.GLACCOUNT,15,5) DR_SUB_ACCOUNT,
+       SUBSTR(CA.GLACCOUNT,21,6) DR_SERVICE_AREA,
+       SUBSTR(CA.GLACCOUNT,28,4) FUTURE,
+       C.ACCOUNTINGPERIOD,
+       LE.SHORTNAME,
+       CP.LEGALNAME,
+       G.DESCRIPTION,
+       NULL, --NO POINT NUMBERS FOR GROUPS
+       DC.COMPONENTNAME,
+       DAL.SHORTNAME CONTRACT,
+       C.PRODUCTIONPERIOD,
+       C.STMTDISPLAYQUANTITY MMBTU,
+       C.PRICE,
+       C.RELATEDCHARGEID,
+       C.DESCRIPTION,
+     C.CHARGE_ID,
+  SUBSTR(DACCT.GLACCOUNT,1,3) DEB_COMPANY,
+       SUBSTR(DACCT.GLACCOUNT,5,4) DEB_COST_COMPANY,
+       SUBSTR(DACCT.GLACCOUNT,10,4) DEB_ACCOUNT,
+       SUBSTR(DACCT.GLACCOUNT,15,5) DEB_SUB_ACCOUNT,
+       SUBSTR(DACCT.GLACCOUNT,21,6) DEB_SERVICE_AREA,
+       SUBSTR(DACCT.GLACCOUNT,28,4) DEB_FUTURE,
+    SUBSTR(CACCT.GLACCOUNT,1,3) CRED_COMPANY,
+       SUBSTR(CACCT.GLACCOUNT,5,4) CRED_COST_COMPANY,
+       SUBSTR(CACCT.GLACCOUNT,10,4) CRED_ACCOUNT,
+       SUBSTR(CACCT.GLACCOUNT,15,5) CRED_SUB_ACCOUNT,
+       SUBSTR(CACCT.GLACCOUNT,21,6) CRED_SERVICE_AREA,
+       SUBSTR(CACCT.GLACCOUNT,28,4) CRED_FUTURE
+  FROM  CHARGE C,
+        CHARTOFACCOUNTS CA,                
+  CHARTOFACCOUNTS DACCT, --DEBIT ASSIGN     
+  CHARTOFACCOUNTS CACCT, --CREDIT ASSIGN    
+        DEALCOMPONENT DC,
+        DEAL DAL,
+        GROUPNAME G,
+       BUSINESSASSOCIATE LE,
+       BUSINESSASSOCIATE CP,
+       STATEMENT STMT,
+       ALIAS A
+,nucdba.ATMOS_CONTROL_PERIOD_LE_V ControlPeriod       
+      WHERE C.ACCOUNTINGCOMPANY = CA.ACCOUNTINGCOMPANY (+)            
+        AND CA.GLACCOUNTCATEGORY = 1789
+
+        --AND C.LASTUPDATEDATE BETWEEN CA.BEGDATE AND CA.ENDDATE      --rtc
+        AND 1 = CASE WHEN c.accountingperiod IS NOT NULL AND c.accountingperiod    BETWEEN CA.BEGDATE AND CA.ENDDATE THEN 1
+                     WHEN c.accountingperiod IS NULL     AND ControlPeriod.BEGDATE BETWEEN CA.BEGDATE AND CA.ENDDATE THEN 1
+        ELSE 0 END 
+
+  AND C.DEBITACCOUNT = DACCT.CHARTOFACCOUNTS_ID (+)
+
+        --AND C.LASTUPDATEDATE BETWEEN DACCT.BEGDATE AND DACCT.ENDDATE   --rtc
+        AND 1 = CASE WHEN c.accountingperiod IS NOT NULL AND c.accountingperiod    BETWEEN DACCT.BEGDATE AND DACCT.ENDDATE THEN 1
+                     WHEN c.accountingperiod IS NULL     AND ControlPeriod.BEGDATE BETWEEN DACCT.BEGDATE AND DACCT.ENDDATE THEN 1
+        ELSE 0 END 
+
+  AND C.CREDITACCOUNT = CACCT.CHARTOFACCOUNTS_ID (+)
+
+        --AND C.LASTUPDATEDATE BETWEEN CACCT.BEGDATE AND CACCT.ENDDATE --rtc
+        AND 1 = CASE WHEN c.accountingperiod IS NOT NULL AND c.accountingperiod    BETWEEN CACCT.BEGDATE AND CACCT.ENDDATE THEN 1
+                     WHEN c.accountingperiod IS NULL     AND ControlPeriod.BEGDATE BETWEEN CACCT.BEGDATE AND CACCT.ENDDATE THEN 1
+        ELSE 0 END 
+
+and ControlPeriod.leid = LE.BUSINESSASSOCIATEHEADER_ID (+)
+    and ControlPeriod.type='Accounting Period'
+    and ControlPeriod.status='Open'
+
+       AND C.AGGREGATIONLOCATIONOBJECTID = G.GROUPNAME_ID (+)
+        AND C.DEALCOMPONENTID= DC.DEALCOMPONENT_ID (+)
+        AND C.CONTRACTGROUP = DAL.DEALHEADER_ID (+)
+        AND C.STATEMENTID = H.STATEMENT_ID
+        AND C.ACCOUNTINGCOMPANY = LE.BUSINESSASSOCIATEHEADER_ID
+        AND C.BUSINESSASSOCIATE = CP.BUSINESSASSOCIATEHEADER_ID
+        AND C.STATEMENTID = STMT.STATEMENT_ID
+        AND C.BUSINESSASSOCIATE = A.ALIASOBJECTID
+        AND A.ALIASDEFINITION_ID = '-44'
+      AND C.TRANSACTIONCODE IN ('-5001759','-5002321') --PURCHASE, IMBALANCE
+  AND C.BUYSELLIND = '-5000068' --BUY
+        AND LE.SHORTNAME = H.LEGAL_ENTITY
+        AND CP.LEGALNAME = H.COUNTERPARTY
+  AND C.AGGREGATIONLOCATIONOBJECTTYPE = '-371' --GROUP
+     and (trunc(productionperiod) between trunc(CP.begdate) and trunc(CP.enddate)  or CP.begdate is null) --WT 5/1/2016 Check when Counterparty changes names
+
+  UNION ALL
+
+  --TPORT CHARGE BASED A RECEIPT POINT--
+
+    SELECT DISTINCT A.ALIASVALUE1,
+          CASE WHEN UPPER(C.EXTERNALSTATEMENTNUMBER) = 'ATMOS' THEN
+                             STMTIDENTIFIER
+                   WHEN C.EXTERNALSTATEMENTNUMBER IS NULL AND LE.SHORTNAME = 'GS-MdTx' THEN
+                      STMT.STMTIDENTIFIER
+                   ELSE C.EXTERNALSTATEMENTNUMBER
+                   END SUPPLIER_INVOICE,
+       STMT.STMTIDENTIFIER,
+       C.STATEMENTID STATEMENT_ID,
+       C.STMTAMOUNT AMOUNT,
+       NULL,
+       SUBSTR(CA.GLACCOUNT,1,3) DR_COMPANY,
+       SUBSTR(CA.GLACCOUNT,5,4) DR_COST_COMPANY,
+       SUBSTR(CA.GLACCOUNT,10,4) DR_ACCOUNT,
+       SUBSTR(CA.GLACCOUNT,15,5) DR_SUB_ACCOUNT,
+       SUBSTR(CA.GLACCOUNT,21,6) DR_SERVICE_AREA,
+       SUBSTR(CA.GLACCOUNT,28,4) FUTURE,
+       C.ACCOUNTINGPERIOD,
+       LE.SHORTNAME,
+       CP.LEGALNAME,
+       P.LEGALNAME,
+       P.SHORTNAME,
+       DEAL.COMPONENTNAME,
+       DEA.SHORTNAME CONTRACT,
+       C.PRODUCTIONPERIOD,
+       C.STMTDISPLAYQUANTITY MMBTU,
+       C.PRICE,
+       C.RELATEDCHARGEID,
+       C.DESCRIPTION,
+     C.CHARGE_ID,
+  SUBSTR(DACCT.GLACCOUNT,1,3) DEB_COMPANY,
+       SUBSTR(DACCT.GLACCOUNT,5,4) DEB_COST_COMPANY,
+       SUBSTR(DACCT.GLACCOUNT,10,4) DEB_ACCOUNT,
+       SUBSTR(DACCT.GLACCOUNT,15,5) DEB_SUB_ACCOUNT,
+       SUBSTR(DACCT.GLACCOUNT,21,6) DEB_SERVICE_AREA,
+       SUBSTR(DACCT.GLACCOUNT,28,4) DEB_FUTURE,
+    SUBSTR(CACCT.GLACCOUNT,1,3) CRED_COMPANY,
+       SUBSTR(CACCT.GLACCOUNT,5,4) CRED_COST_COMPANY,
+       SUBSTR(CACCT.GLACCOUNT,10,4) CRED_ACCOUNT,
+       SUBSTR(CACCT.GLACCOUNT,15,5) CRED_SUB_ACCOUNT,
+       SUBSTR(CACCT.GLACCOUNT,21,6) CRED_SERVICE_AREA,
+       SUBSTR(CACCT.GLACCOUNT,28,4) CRED_FUTURE
+  FROM  CHARGE C,
+        CHARTOFACCOUNTS CA,                 
+  CHARTOFACCOUNTS DACCT, --DEBIT ASSIGN     
+  CHARTOFACCOUNTS CACCT, --CREDIT ASSIGN    
+        DEALCOMPONENT DEAL,
+        POINT P,
+        --FACILITY F,
+       BUSINESSASSOCIATE LE,
+       BUSINESSASSOCIATE CP,
+       STATEMENT STMT,
+       ALIAS A,
+    DEAL DEA
+,nucdba.ATMOS_CONTROL_PERIOD_LE_V ControlPeriod    
+  WHERE C.ACCOUNTINGCOMPANY = CA.ACCOUNTINGCOMPANY (+)
+        AND CA.GLACCOUNTCATEGORY = 1789
+
+        --AND C.LASTUPDATEDATE BETWEEN CA.BEGDATE AND CA.ENDDATE --rtc
+        AND 1 = CASE WHEN c.accountingperiod IS NOT NULL AND c.accountingperiod    BETWEEN CA.BEGDATE AND CA.ENDDATE THEN 1
+                     WHEN c.accountingperiod IS NULL     AND ControlPeriod.BEGDATE BETWEEN CA.BEGDATE AND CA.ENDDATE THEN 1
+        ELSE 0 END 
+
+  AND C.DEBITACCOUNT = DACCT.CHARTOFACCOUNTS_ID (+)
+
+--        AND C.LASTUPDATEDATE BETWEEN DACCT.BEGDATE AND DACCT.ENDDATE  --rtc
+        AND 1 = CASE WHEN c.accountingperiod IS NOT NULL AND c.accountingperiod    BETWEEN DACCT.BEGDATE AND DACCT.ENDDATE THEN 1
+                     WHEN c.accountingperiod IS NULL     AND ControlPeriod.BEGDATE BETWEEN DACCT.BEGDATE AND DACCT.ENDDATE THEN 1
+        ELSE 0 END 
+
+  AND C.CREDITACCOUNT = CACCT.CHARTOFACCOUNTS_ID (+)
+
+        --AND C.LASTUPDATEDATE BETWEEN CACCT.BEGDATE AND CACCT.ENDDATE --rtc
+        AND 1 = CASE WHEN c.accountingperiod IS NOT NULL AND c.accountingperiod    BETWEEN CACCT.BEGDATE AND CACCT.ENDDATE THEN 1
+                     WHEN c.accountingperiod IS NULL     AND ControlPeriod.BEGDATE BETWEEN CACCT.BEGDATE AND CACCT.ENDDATE THEN 1
+        ELSE 0 END 
+
+and ControlPeriod.leid = LE.BUSINESSASSOCIATEHEADER_ID (+)        
+    and ControlPeriod.type='Accounting Period'
+    and ControlPeriod.status='Open'
+
+        AND C.AGGREGATIONSOURCELOCOBJECTID = P.POINTHEADER_ID (+)
+        AND C.DEALCOMPONENTID = DEAL.DEALCOMPONENT_ID (+)
+        AND C.CONTRACTGROUP = DEA.DEALHEADER_ID (+)
+        AND C.STATEMENTID = H.STATEMENT_ID
+        AND C.ACCOUNTINGCOMPANY = LE.BUSINESSASSOCIATEHEADER_ID
+        AND C.BUSINESSASSOCIATE = CP.BUSINESSASSOCIATEHEADER_ID
+        AND C.STATEMENTID = STMT.STATEMENT_ID
+        AND C.BUSINESSASSOCIATE = A.ALIASOBJECTID
+        AND A.ALIASDEFINITION_ID = '-44'
+     AND C.TRANSACTIONCODE = '-5001761'  --TPORT
+  AND C.BUYSELLIND = '-5000068'
+  AND (C.AGGREGATIONSOURCELOCOBJECTTYPE <> '-371' OR C.AGGREGATIONSOURCELOCOBJECTTYPE IS NULL) --GROUP
+       AND LE.SHORTNAME = H.LEGAL_ENTITY
+       AND CP.LEGALNAME = H.COUNTERPARTY
+       and (trunc(productionperiod) between trunc(p.begdate) and trunc(p.enddate)  or p.begdate is null)    --WT 5/1/2016 Check when point changes names
+     and (trunc(productionperiod) between trunc(CP.begdate) and trunc(CP.enddate)  or CP.begdate is null) --WT 5/1/2016 Check when Counterparty changes names
+
+    UNION ALL
+
+    --TPORT CHARGE BASED A RECEIPT GROUP--
+
+              SELECT DISTINCT A.ALIASVALUE1,
+          CASE WHEN UPPER(C.EXTERNALSTATEMENTNUMBER) = 'ATMOS' THEN
+                             STMTIDENTIFIER
+                   WHEN C.EXTERNALSTATEMENTNUMBER IS NULL AND LE.SHORTNAME = 'GS-MdTx' THEN
+                      STMT.STMTIDENTIFIER
+                   ELSE C.EXTERNALSTATEMENTNUMBER
+                   END SUPPLIER_INVOICE,
+       STMT.STMTIDENTIFIER,
+       C.STATEMENTID STATEMENT_ID,
+       C.STMTAMOUNT AMOUNT,
+       NULL,
+       SUBSTR(CA.GLACCOUNT,1,3) DR_COMPANY,
+       SUBSTR(CA.GLACCOUNT,5,4) DR_COST_COMPANY,
+       SUBSTR(CA.GLACCOUNT,10,4) DR_ACCOUNT,
+       SUBSTR(CA.GLACCOUNT,15,5) DR_SUB_ACCOUNT,
+       SUBSTR(CA.GLACCOUNT,21,6) DR_SERVICE_AREA,
+       SUBSTR(CA.GLACCOUNT,28,4) FUTURE,
+       C.ACCOUNTINGPERIOD,
+       LE.SHORTNAME,
+       CP.LEGALNAME,
+       G.DESCRIPTION,
+       NULL,--POINT NUMBER
+       DEAL.COMPONENTNAME,
+       DEA.SHORTNAME CONTRACT,
+       C.PRODUCTIONPERIOD,
+       C.STMTDISPLAYQUANTITY MMBTU,
+       C.PRICE,
+       C.RELATEDCHARGEID,
+       C.DESCRIPTION,
+     C.CHARGE_ID,
+  SUBSTR(DACCT.GLACCOUNT,1,3) DEB_COMPANY,
+       SUBSTR(DACCT.GLACCOUNT,5,4) DEB_COST_COMPANY,
+       SUBSTR(DACCT.GLACCOUNT,10,4) DEB_ACCOUNT,
+       SUBSTR(DACCT.GLACCOUNT,15,5) DEB_SUB_ACCOUNT,
+       SUBSTR(DACCT.GLACCOUNT,21,6) DEB_SERVICE_AREA,
+       SUBSTR(DACCT.GLACCOUNT,28,4) DEB_FUTURE,
+    SUBSTR(CACCT.GLACCOUNT,1,3) CRED_COMPANY,
+       SUBSTR(CACCT.GLACCOUNT,5,4) CRED_COST_COMPANY,
+       SUBSTR(CACCT.GLACCOUNT,10,4) CRED_ACCOUNT,
+       SUBSTR(CACCT.GLACCOUNT,15,5) CRED_SUB_ACCOUNT,
+       SUBSTR(CACCT.GLACCOUNT,21,6) CRED_SERVICE_AREA,
+       SUBSTR(CACCT.GLACCOUNT,28,4) CRED_FUTURE       
+  FROM  CHARGE C,
+        CHARTOFACCOUNTS CA,                 
+  CHARTOFACCOUNTS DACCT, --DEBIT ASSIGN     
+  CHARTOFACCOUNTS CACCT, --CREDIT ASSIGN    
+        DEALCOMPONENT DEAL,
+        GROUPNAME G,
+       BUSINESSASSOCIATE LE,
+       BUSINESSASSOCIATE CP,
+       STATEMENT STMT,
+       ALIAS A,
+    DEAL DEA
+,nucdba.ATMOS_CONTROL_PERIOD_LE_V ControlPeriod    
+  WHERE C.ACCOUNTINGCOMPANY = CA.ACCOUNTINGCOMPANY (+)
+        AND CA.GLACCOUNTCATEGORY = 1789
+
+        --   AND C.LASTUPDATEDATE BETWEEN CA.BEGDATE AND CA.ENDDATE --rtc
+        AND 1 = CASE WHEN c.accountingperiod IS NOT NULL AND c.accountingperiod    BETWEEN CA.BEGDATE AND CA.ENDDATE THEN 1
+                     WHEN c.accountingperiod IS NULL     AND ControlPeriod.BEGDATE BETWEEN CA.BEGDATE AND CA.ENDDATE THEN 1
+        ELSE 0 END 
+
+
+  AND C.DEBITACCOUNT = DACCT.CHARTOFACCOUNTS_ID (+)
+
+        --  AND C.LASTUPDATEDATE BETWEEN DACCT.BEGDATE AND DACCT.ENDDATE --rtc
+        AND 1 = CASE WHEN c.accountingperiod IS NOT NULL AND c.accountingperiod    BETWEEN DACCT.BEGDATE AND DACCT.ENDDATE THEN 1
+                     WHEN c.accountingperiod IS NULL     AND ControlPeriod.BEGDATE BETWEEN DACCT.BEGDATE AND DACCT.ENDDATE THEN 1
+        ELSE 0 END 
+
+
+  AND C.CREDITACCOUNT = CACCT.CHARTOFACCOUNTS_ID (+)
+
+        --  AND C.LASTUPDATEDATE BETWEEN CACCT.BEGDATE AND CACCT.ENDDATE --rtc
+        AND 1 = CASE WHEN c.accountingperiod IS NOT NULL AND c.accountingperiod    BETWEEN CACCT.BEGDATE AND CACCT.ENDDATE THEN 1
+                     WHEN c.accountingperiod IS NULL     AND ControlPeriod.BEGDATE BETWEEN CACCT.BEGDATE AND CACCT.ENDDATE THEN 1
+        ELSE 0 END 
+
+and ControlPeriod.leid = LE.BUSINESSASSOCIATEHEADER_ID (+)
+    and ControlPeriod.type='Accounting Period'
+    and ControlPeriod.status='Open'
+
+        AND C.AGGREGATIONSOURCELOCOBJECTID = G.GROUPNAME_ID (+)
+        AND C.DEALCOMPONENTID = DEAL.DEALCOMPONENT_ID (+)
+        AND C.CONTRACTGROUP = DEA.DEALHEADER_ID (+)
+        AND C.STATEMENTID = H.STATEMENT_ID
+        AND C.ACCOUNTINGCOMPANY = LE.BUSINESSASSOCIATEHEADER_ID
+        AND C.BUSINESSASSOCIATE = CP.BUSINESSASSOCIATEHEADER_ID
+        AND C.STATEMENTID = STMT.STATEMENT_ID
+        AND C.BUSINESSASSOCIATE = A.ALIASOBJECTID
+        AND A.ALIASDEFINITION_ID = '-44'
+     AND C.TRANSACTIONCODE = '-5001761'  --TPORT
+  AND C.BUYSELLIND = '-5000068' --BUY
+  AND C.AGGREGATIONSOURCELOCOBJECTTYPE = '-371' --GROUP
+       AND LE.SHORTNAME = H.LEGAL_ENTITY
+       AND CP.LEGALNAME = H.COUNTERPARTY
+       and (trunc(productionperiod) between trunc(CP.begdate) and trunc(CP.enddate)  or CP.begdate is null) --WT 5/1/2016 Check when Counterparty changes names
+
+    UNION ALL
+    --A STORAGE,CASHOUT,OR PENALTY RECORD BASED ON A POINT LOCATION--
+
+         SELECT DISTINCT A.ALIASVALUE1,
+          CASE WHEN UPPER(C.EXTERNALSTATEMENTNUMBER) = 'ATMOS' THEN
+                             STMTIDENTIFIER
+                   WHEN C.EXTERNALSTATEMENTNUMBER IS NULL AND LE.SHORTNAME = 'GS-MdTx' THEN
+                      STMT.STMTIDENTIFIER
+                   ELSE C.EXTERNALSTATEMENTNUMBER
+                   END SUPPLIER_INVOICE,
+       STMT.STMTIDENTIFIER,
+       C.STATEMENTID STATEMENT_ID,
+       C.STMTAMOUNT AMOUNT,
+       NULL,
+       SUBSTR(CA.GLACCOUNT,1,3) DR_COMPANY,
+       SUBSTR(CA.GLACCOUNT,5,4) DR_COST_COMPANY,
+       SUBSTR(CA.GLACCOUNT,10,4) DR_ACCOUNT,
+       SUBSTR(CA.GLACCOUNT,15,5) DR_SUB_ACCOUNT,
+       SUBSTR(CA.GLACCOUNT,21,6) DR_SERVICE_AREA,
+       SUBSTR(CA.GLACCOUNT,28,4) FUTURE,
+       C.ACCOUNTINGPERIOD,
+       LE.SHORTNAME,
+       CP.LEGALNAME,
+       P.LEGALNAME,
+       P.SHORTNAME,
+       DEAL.COMPONENTNAME,
+       DEA.SHORTNAME CONTRACT,
+       C.PRODUCTIONPERIOD,
+       C.STMTDISPLAYQUANTITY MMBTU,
+       C.PRICE,
+       C.RELATEDCHARGEID,
+       C.DESCRIPTION,
+     C.CHARGE_ID,
+  SUBSTR(DACCT.GLACCOUNT,1,3) DEB_COMPANY,
+       SUBSTR(DACCT.GLACCOUNT,5,4) DEB_COST_COMPANY,
+       SUBSTR(DACCT.GLACCOUNT,10,4) DEB_ACCOUNT,
+       SUBSTR(DACCT.GLACCOUNT,15,5) DEB_SUB_ACCOUNT,
+       SUBSTR(DACCT.GLACCOUNT,21,6) DEB_SERVICE_AREA,
+       SUBSTR(DACCT.GLACCOUNT,28,4) DEB_FUTURE,
+    SUBSTR(CACCT.GLACCOUNT,1,3) CRED_COMPANY,
+       SUBSTR(CACCT.GLACCOUNT,5,4) CRED_COST_COMPANY,
+       SUBSTR(CACCT.GLACCOUNT,10,4) CRED_ACCOUNT,
+       SUBSTR(CACCT.GLACCOUNT,15,5) CRED_SUB_ACCOUNT,
+       SUBSTR(CACCT.GLACCOUNT,21,6) CRED_SERVICE_AREA,
+       SUBSTR(CACCT.GLACCOUNT,28,4) CRED_FUTURE
+  FROM  CHARGE C,
+        CHARTOFACCOUNTS CA,                 
+  CHARTOFACCOUNTS DACCT, --DEBIT ASSIGN     
+  CHARTOFACCOUNTS CACCT, --CREDIT ASSIGN    
+        DEALCOMPONENT DEAL,
+        POINT P,
+        --FACILITY F,
+       BUSINESSASSOCIATE LE,
+       BUSINESSASSOCIATE CP,
+       STATEMENT STMT,
+       ALIAS A,
+    DEAL DEA
+,nucdba.ATMOS_CONTROL_PERIOD_LE_V ControlPeriod    
+  WHERE C.ACCOUNTINGCOMPANY = CA.ACCOUNTINGCOMPANY (+)
+        AND CA.GLACCOUNTCATEGORY = 1789
+
+    --AND C.LASTUPDATEDATE BETWEEN CA.BEGDATE AND CA.ENDDATE --rtc
+        AND 1 = CASE WHEN c.accountingperiod IS NOT NULL AND c.accountingperiod    BETWEEN CA.BEGDATE AND CA.ENDDATE THEN 1
+                     WHEN c.accountingperiod IS NULL     AND ControlPeriod.BEGDATE BETWEEN CA.BEGDATE AND CA.ENDDATE THEN 1
+        ELSE 0 END 
+
+  AND C.DEBITACCOUNT = DACCT.CHARTOFACCOUNTS_ID (+)
+
+   --AND C.LASTUPDATEDATE BETWEEN DACCT.BEGDATE AND DACCT.ENDDATE --rtc
+        AND 1 = CASE WHEN c.accountingperiod IS NOT NULL AND c.accountingperiod    BETWEEN DACCT.BEGDATE AND DACCT.ENDDATE THEN 1
+                     WHEN c.accountingperiod IS NULL     AND ControlPeriod.BEGDATE BETWEEN DACCT.BEGDATE AND DACCT.ENDDATE THEN 1
+        ELSE 0 END    
+
+  AND C.CREDITACCOUNT = CACCT.CHARTOFACCOUNTS_ID (+)
+
+   --AND C.LASTUPDATEDATE BETWEEN CACCT.BEGDATE AND CACCT.ENDDATE --rtc
+        AND 1 = CASE WHEN c.accountingperiod IS NOT NULL AND c.accountingperiod    BETWEEN CACCT.BEGDATE AND CACCT.ENDDATE THEN 1
+                     WHEN c.accountingperiod IS NULL     AND ControlPeriod.BEGDATE BETWEEN CACCT.BEGDATE AND CACCT.ENDDATE THEN 1
+        ELSE 0 END 
+
+and ControlPeriod.leid = LE.BUSINESSASSOCIATEHEADER_ID (+)
+    and ControlPeriod.type='Accounting Period'
+    and ControlPeriod.status='Open'
+
+        AND C.AGGREGATIONLOCATIONOBJECTID = P.POINTHEADER_ID(+)
+        AND C.DEALCOMPONENTID = DEAL.DEALCOMPONENT_ID (+)
+        AND C.CONTRACTGROUP = DEA.DEALHEADER_ID (+)
+        AND C.STATEMENTID = H.STATEMENT_ID
+        AND C.ACCOUNTINGCOMPANY = LE.BUSINESSASSOCIATEHEADER_ID
+        AND C.BUSINESSASSOCIATE = CP.BUSINESSASSOCIATEHEADER_ID
+        AND C.STATEMENTID = STMT.STATEMENT_ID
+        AND C.BUSINESSASSOCIATE = A.ALIASOBJECTID
+        AND A.ALIASDEFINITION_ID = '-44'
+     AND C.TRANSACTIONCODE IN ('-5001762','-5002316','-5002317')  --STORAGE, CASHOUT,PENALTY
+  AND C.BUYSELLIND = '-5000068'
+  AND C.AGGREGATIONSOURCELOCOBJECTTYPE IS NULL --RECEIPT POINT
+       AND LE.SHORTNAME = H.LEGAL_ENTITY
+       AND CP.LEGALNAME = H.COUNTERPARTY
+        and (trunc(productionperiod) between trunc(p.begdate) and trunc(p.enddate)  or p.begdate is null)    --WT 5/1/2016 Check when point changes names
+        and (trunc(productionperiod) between trunc(CP.begdate) and trunc(CP.enddate)  or CP.begdate is null) --WT 5/1/2016 Check when Counterparty changes names
+
+    UNION ALL
+
+    --A STORAGE,CASHOUT,OR PENALTY RECORD BASED ON A POINT RECEIPT POINT--
+
+         SELECT DISTINCT A.ALIASVALUE1,
+          CASE WHEN UPPER(C.EXTERNALSTATEMENTNUMBER) = 'ATMOS' THEN
+                             STMTIDENTIFIER
+                   WHEN C.EXTERNALSTATEMENTNUMBER IS NULL AND LE.SHORTNAME = 'GS-MdTx' THEN
+                      STMT.STMTIDENTIFIER
+                   ELSE C.EXTERNALSTATEMENTNUMBER
+                   END SUPPLIER_INVOICE,
+       STMT.STMTIDENTIFIER,
+       C.STATEMENTID STATEMENT_ID,
+       C.STMTAMOUNT AMOUNT,
+       NULL,
+       SUBSTR(CA.GLACCOUNT,1,3) DR_COMPANY,
+       SUBSTR(CA.GLACCOUNT,5,4) DR_COST_COMPANY,
+       SUBSTR(CA.GLACCOUNT,10,4) DR_ACCOUNT,
+       SUBSTR(CA.GLACCOUNT,15,5) DR_SUB_ACCOUNT,
+       SUBSTR(CA.GLACCOUNT,21,6) DR_SERVICE_AREA,
+       SUBSTR(CA.GLACCOUNT,28,4) FUTURE,
+       C.ACCOUNTINGPERIOD,
+       LE.SHORTNAME,
+       CP.LEGALNAME,
+       P.LEGALNAME,
+       P.SHORTNAME,
+       DEAL.COMPONENTNAME,
+       DEA.SHORTNAME CONTRACT,
+       C.PRODUCTIONPERIOD,
+       C.STMTDISPLAYQUANTITY MMBTU,
+       C.PRICE,
+       C.RELATEDCHARGEID,
+       C.DESCRIPTION,
+     C.CHARGE_ID,
+  SUBSTR(DACCT.GLACCOUNT,1,3) DEB_COMPANY,
+       SUBSTR(DACCT.GLACCOUNT,5,4) DEB_COST_COMPANY,
+       SUBSTR(DACCT.GLACCOUNT,10,4) DEB_ACCOUNT,
+       SUBSTR(DACCT.GLACCOUNT,15,5) DEB_SUB_ACCOUNT,
+       SUBSTR(DACCT.GLACCOUNT,21,6) DEB_SERVICE_AREA,
+       SUBSTR(DACCT.GLACCOUNT,28,4) DEB_FUTURE,
+    SUBSTR(CACCT.GLACCOUNT,1,3) CRED_COMPANY,
+       SUBSTR(CACCT.GLACCOUNT,5,4) CRED_COST_COMPANY,
+       SUBSTR(CACCT.GLACCOUNT,10,4) CRED_ACCOUNT,
+       SUBSTR(CACCT.GLACCOUNT,15,5) CRED_SUB_ACCOUNT,
+       SUBSTR(CACCT.GLACCOUNT,21,6) CRED_SERVICE_AREA,
+       SUBSTR(CACCT.GLACCOUNT,28,4) CRED_FUTURE
+  FROM  CHARGE C,
+        CHARTOFACCOUNTS CA,                 
+  CHARTOFACCOUNTS DACCT, --DEBIT ASSIGN     
+  CHARTOFACCOUNTS CACCT, --CREDIT ASSIGN    
+        DEALCOMPONENT DEAL,
+        POINT P,
+        --FACILITY F,
+       BUSINESSASSOCIATE LE,
+       BUSINESSASSOCIATE CP,
+       STATEMENT STMT,
+       ALIAS A,
+    DEAL DEA
+,nucdba.ATMOS_CONTROL_PERIOD_LE_V ControlPeriod    
+  WHERE C.ACCOUNTINGCOMPANY = CA.ACCOUNTINGCOMPANY (+)
+        AND CA.GLACCOUNTCATEGORY = 1789
+
+          --AND C.LASTUPDATEDATE BETWEEN CA.BEGDATE AND CA.ENDDATE  --rtc        
+        AND 1 = CASE WHEN c.accountingperiod IS NOT NULL AND c.accountingperiod    BETWEEN CA.BEGDATE AND CA.ENDDATE THEN 1
+                     WHEN c.accountingperiod IS NULL     AND ControlPeriod.BEGDATE BETWEEN CA.BEGDATE AND CA.ENDDATE THEN 1
+        ELSE 0 END 
+
+  AND C.DEBITACCOUNT = DACCT.CHARTOFACCOUNTS_ID (+)
+
+            --AND C.LASTUPDATEDATE BETWEEN DACCT.BEGDATE AND DACCT.ENDDATE  --rtc
+        AND 1 = CASE WHEN c.accountingperiod IS NOT NULL AND c.accountingperiod    BETWEEN DACCT.BEGDATE AND DACCT.ENDDATE THEN 1
+                     WHEN c.accountingperiod IS NULL     AND ControlPeriod.BEGDATE BETWEEN DACCT.BEGDATE AND DACCT.ENDDATE THEN 1
+        ELSE 0 END             
+
+  AND C.CREDITACCOUNT = CACCT.CHARTOFACCOUNTS_ID (+)
+
+     --AND C.LASTUPDATEDATE BETWEEN CACCT.BEGDATE AND CACCT.ENDDATE --rtc
+        AND 1 = CASE WHEN c.accountingperiod IS NOT NULL AND c.accountingperiod    BETWEEN CACCT.BEGDATE AND CACCT.ENDDATE THEN 1
+                     WHEN c.accountingperiod IS NULL     AND ControlPeriod.BEGDATE BETWEEN CACCT.BEGDATE AND CACCT.ENDDATE THEN 1
+        ELSE 0 END      
+
+and ControlPeriod.leid = LE.BUSINESSASSOCIATEHEADER_ID (+)
+    and ControlPeriod.type='Accounting Period'
+    and ControlPeriod.status='Open'
+
+        AND C.AGGREGATIONSOURCELOCOBJECTID = P.POINTHEADER_ID (+)
+        AND C.DEALCOMPONENTID = DEAL.DEALCOMPONENT_ID (+)
+        AND C.CONTRACTGROUP = DEA.DEALHEADER_ID (+)
+        AND C.STATEMENTID = H.STATEMENT_ID
+        AND C.ACCOUNTINGCOMPANY = LE.BUSINESSASSOCIATEHEADER_ID
+        AND C.BUSINESSASSOCIATE = CP.BUSINESSASSOCIATEHEADER_ID
+        AND C.STATEMENTID = STMT.STATEMENT_ID
+        AND C.BUSINESSASSOCIATE = A.ALIASOBJECTID
+        AND A.ALIASDEFINITION_ID = '-44'
+     AND C.TRANSACTIONCODE IN ('-5001762','-5002316','-5002317')  --STORAGE, CASHOUT,PENALTY
+  AND C.BUYSELLIND = '-5000068'
+  AND C.AGGREGATIONSOURCELOCOBJECTTYPE IS NOT NULL --RECEIPT POINT
+       AND LE.SHORTNAME = H.LEGAL_ENTITY
+       AND CP.LEGALNAME = H.COUNTERPARTY
+       and (trunc(productionperiod) between trunc(p.begdate) and trunc(p.enddate)  or p.begdate is null)    --WT 5/1/2016 Check when point changes names
+     and (trunc(productionperiod) between trunc(CP.begdate) and trunc(CP.enddate)  or CP.begdate is null) --WT 5/1/2016 Check when Counterparty changes names
+
+    UNION ALL
+
+    SELECT DISTINCT A.ALIASVALUE1,
+          CASE WHEN UPPER(C.EXTERNALSTATEMENTNUMBER) = 'ATMOS' THEN
+                             STMTIDENTIFIER
+                   WHEN C.EXTERNALSTATEMENTNUMBER IS NULL AND LE.SHORTNAME = 'GS-MdTx' THEN
+                      STMT.STMTIDENTIFIER
+                   ELSE C.EXTERNALSTATEMENTNUMBER
+                   END SUPPLIER_INVOICE,
+       STMT.STMTIDENTIFIER,
+       C.STATEMENTID STATEMENT_ID,
+       C.STMTAMOUNT AMOUNT,
+       NULL,
+       SUBSTR(CA.GLACCOUNT,1,3) DR_COMPANY,
+       SUBSTR(CA.GLACCOUNT,5,4) DR_COST_COMPANY,
+       SUBSTR(CA.GLACCOUNT,10,4) DR_ACCOUNT,
+       SUBSTR(CA.GLACCOUNT,15,5) DR_SUB_ACCOUNT,
+       SUBSTR(CA.GLACCOUNT,21,6) DR_SERVICE_AREA,
+       SUBSTR(CA.GLACCOUNT,28,4) FUTURE,
+       C.ACCOUNTINGPERIOD,
+       LE.SHORTNAME,
+       CP.LEGALNAME,
+       NULL, --POINT
+       NULL, --POINT
+    NULL, --DEAL
+       IA.NAME||' | '||LE.SHORTNAME||' | '||LE.LEGALNAME CONTRACT,
+       C.PRODUCTIONPERIOD,
+       C.STMTDISPLAYQUANTITY MMBTU,
+       C.PRICE,
+       C.RELATEDCHARGEID,
+       C.DESCRIPTION,
+       C.CHARGE_ID,
+    SUBSTR(DACCT.GLACCOUNT,1,3) DEB_COMPANY,
+       SUBSTR(DACCT.GLACCOUNT,5,4) DEB_COST_COMPANY,
+       SUBSTR(DACCT.GLACCOUNT,10,4) DEB_ACCOUNT,
+       SUBSTR(DACCT.GLACCOUNT,15,5) DEB_SUB_ACCOUNT,
+       SUBSTR(DACCT.GLACCOUNT,21,6) DEB_SERVICE_AREA,
+       SUBSTR(DACCT.GLACCOUNT,28,4) DEB_FUTURE,
+    SUBSTR(CACCT.GLACCOUNT,1,3) CRED_COMPANY,
+       SUBSTR(CACCT.GLACCOUNT,5,4) CRED_COST_COMPANY,
+       SUBSTR(CACCT.GLACCOUNT,10,4) CRED_ACCOUNT,
+       SUBSTR(CACCT.GLACCOUNT,15,5) CRED_SUB_ACCOUNT,
+       SUBSTR(CACCT.GLACCOUNT,21,6) CRED_SERVICE_AREA,
+       SUBSTR(CACCT.GLACCOUNT,28,4) CRED_FUTURE
+  FROM  CHARGE C,                           
+        CHARTOFACCOUNTS CA,                 
+  CHARTOFACCOUNTS DACCT, --DEBIT ASSIGN     
+  CHARTOFACCOUNTS CACCT, --CREDIT ASSIGN    
+       BUSINESSASSOCIATE LE,
+       BUSINESSASSOCIATE CP,
+       STATEMENT STMT,
+       ALIAS A,
+    INVENTORYACCOUNT IA
+,nucdba.ATMOS_CONTROL_PERIOD_LE_V ControlPeriod    
+      WHERE C.ACCOUNTINGCOMPANY = CA.ACCOUNTINGCOMPANY (+)
+        AND CA.GLACCOUNTCATEGORY = 1789
+
+       --AND C.LASTUPDATEDATE BETWEEN CA.BEGDATE AND CA.ENDDATE  --rtc
+        AND 1 = CASE WHEN c.accountingperiod IS NOT NULL AND c.accountingperiod    BETWEEN CA.BEGDATE AND CA.ENDDATE THEN 1
+                     WHEN c.accountingperiod IS NULL     AND ControlPeriod.BEGDATE BETWEEN CA.BEGDATE AND CA.ENDDATE THEN 1
+        ELSE 0 END 
+
+  AND C.DEBITACCOUNT = DACCT.CHARTOFACCOUNTS_ID (+)
+
+        -- AND C.LASTUPDATEDATE BETWEEN DACCT.BEGDATE AND DACCT.ENDDATE  --rtc
+        AND 1 = CASE WHEN c.accountingperiod IS NOT NULL AND c.accountingperiod    BETWEEN DACCT.BEGDATE AND DACCT.ENDDATE THEN 1
+                     WHEN c.accountingperiod IS NULL     AND ControlPeriod.BEGDATE BETWEEN DACCT.BEGDATE AND DACCT.ENDDATE THEN 1
+        ELSE 0 END 
+
+  AND C.CREDITACCOUNT = CACCT.CHARTOFACCOUNTS_ID (+)
+
+      --AND C.LASTUPDATEDATE BETWEEN CACCT.BEGDATE AND CACCT.ENDDATE --rtc
+        AND 1 = CASE WHEN c.accountingperiod IS NOT NULL AND c.accountingperiod    BETWEEN CACCT.BEGDATE AND CACCT.ENDDATE THEN 1
+                     WHEN c.accountingperiod IS NULL     AND ControlPeriod.BEGDATE BETWEEN CACCT.BEGDATE AND CACCT.ENDDATE THEN 1
+        ELSE 0 END 
+
+ and ControlPeriod.leid = LE.BUSINESSASSOCIATEHEADER_ID (+)
+     and ControlPeriod.type='Accounting Period'
+    and ControlPeriod.status='Open'
+
+  AND C.INVENTORYACCOUNT = IA.INVENTORYACCOUNTHEADER_ID (+)
+        AND C.STATEMENTID = H.STATEMENT_ID
+        AND C.ACCOUNTINGCOMPANY = LE.BUSINESSASSOCIATEHEADER_ID
+        AND C.BUSINESSASSOCIATE = CP.BUSINESSASSOCIATEHEADER_ID
+        AND C.STATEMENTID = STMT.STATEMENT_ID
+        AND C.BUSINESSASSOCIATE = A.ALIASOBJECTID
+        AND A.ALIASDEFINITION_ID = '-44'
+      AND C.TRANSACTIONCODE = '-5001764' --INVENTORY
+   AND C.PRICECOMPONENT_ID IN ('1183','1187','1230','1200')
+  AND C.BUYSELLIND = '-5000068' --BUY
+       AND LE.SHORTNAME = H.LEGAL_ENTITY
+       AND CP.LEGALNAME = H.COUNTERPARTY
+      and (trunc(productionperiod) between trunc(CP.begdate) and trunc(CP.enddate)  or CP.begdate is null); --WT 5/1/2016 Check when Counterparty changes names
+
+  V_DETAIL_ROWCOUNT := SQL%ROWCOUNT;
+
+  IF V_DETAIL_ROWCOUNT = 0 THEN
+
+       INSERT INTO ATMOS_AP_ERRORS VALUES
+                    (NULL,
+               V_USER_SESSION_ID,
+               H.LEGAL_ENTITY,
+               H.SUPPLIER_INVOICE,
+               H.STMTIDENTIFIER,
+            H.STATEMENT_ID,
+            'NO CHARGE RECORDS EXIST FOR STATEMENT: '||H.STMTIDENTIFIER||', LEGAL ENTITY: '|| H.LEGAL_ENTITY,
+            V_PROCESS,
+            SYSDATE);
+
+      DELETE
+      FROM ATMOS_AP_HEADER_TEMP
+      WHERE LEGAL_ENTITY = H.LEGAL_ENTITY
+         AND COUNTERPARTY = H.COUNTERPARTY
+         AND STATEMENT_ID = H.STATEMENT_ID;
+
+ GOTO END_HEADER_LOOP;
+
+  END IF;
+
+  SELECT SUM(AMOUNT)
+  INTO V_DTL_AMOUNT
+  FROM ATMOS_AP_DETAIL_TEMP;
+
+ -- DBMS_OUTPUT.PUT_LINE('DTL AMOUNT IS  = ' || V_DTL_AMOUNT|| 'HEADERAMOUNT IS '|| H.STATEMENT_TOTAL);
+
+ -- 6.2 2/21/2014 Justin Leger - Changed validation check to ABS value of V_DTL_AMOUNT.
+  IF ABS(V_DTL_AMOUNT) != H.STATEMENT_TOTAL THEN
+
+        INSERT INTO ATMOS_AP_ERRORS VALUES
+                    (NULL,
+               V_USER_SESSION_ID,
+               H.LEGAL_ENTITY,
+               H.SUPPLIER_INVOICE,
+               H.STMTIDENTIFIER,
+            H.STATEMENT_ID,
+            'SUM OF DETAILS ('||V_DTL_AMOUNT||') DOES NOT MATCH TOTAL ('||H.STATEMENT_TOTAL||') FOR STATEMENT: '||H.STMTIDENTIFIER||', LEGAL ENTITY: '|| H.LEGAL_ENTITY,
+            V_PROCESS,
+            SYSDATE);
+      DELETE
+      FROM ATMOS_AP_DETAIL_TEMP;      
+
+      DELETE
+      FROM ATMOS_AP_HEADER_TEMP
+      WHERE LEGAL_ENTITY = H.LEGAL_ENTITY
+         AND COUNTERPARTY = H.COUNTERPARTY
+         AND STATEMENT_ID = H.STATEMENT_ID;
+
+      GOTO END_HEADER_LOOP;
+
+  ELSE
+
+        V_ERROR_COUNTER := 0;
+
+         FOR D IN DTLHEADERCURSOR LOOP
+
+   --V_ERROR_COUNTER := 0;
+
+             -- DBMS_OUTPUT.PUT_LINE('D.DR_COMPANY ' || D.DR_COMPANY );
+
+              IF D.DR_COMPANY IS NULL THEN
+
+         INSERT INTO ATMOS_AP_ERRORS VALUES
+                    (NULL,
+               V_USER_SESSION_ID,
+               D.LEGAL_ENTITY,
+               D.SUPPLIER_INVOICE,
+               D.STMTIDENTIFIER,
+            D.STATEMENT_ID,
+            D.GLTYPE||' GL CODE-COMPANY IS NOT COMPLETE FOR LEGAL ENTITY: '||D.LEGAL_ENTITY||', STATEMENT: '||D.STMTIDENTIFIER,
+            V_PROCESS,
+            SYSDATE);
+
+                V_ERROR_COUNTER := V_ERROR_COUNTER + 1;
+
+              ELSIF D.DR_COST_COMPANY IS NULL THEN
+
+       INSERT INTO ATMOS_AP_ERRORS VALUES
+                    (NULL,
+               V_USER_SESSION_ID,
+               D.LEGAL_ENTITY,
+               D.SUPPLIER_INVOICE,
+               D.STMTIDENTIFIER,
+            D.STATEMENT_ID,
+             D.GLTYPE||' GL CODE-COST COMPANY IS NOT COMPLETE FOR LEGAL ENTITY: '||D.LEGAL_ENTITY||', STATEMENT: '||D.STMTIDENTIFIER,
+            V_PROCESS,
+            SYSDATE);
+
+                 V_ERROR_COUNTER := V_ERROR_COUNTER + 1;
+
+             ELSIF D.DR_ACCOUNT IS NULL THEN
+
+        INSERT INTO ATMOS_AP_ERRORS VALUES
+                    (NULL,
+               V_USER_SESSION_ID,
+               D.LEGAL_ENTITY,
+               D.SUPPLIER_INVOICE,
+               D.STMTIDENTIFIER,
+            D.STATEMENT_ID,
+             D.GLTYPE||' GL CODE-ACCOUNT IS NOT COMPLETE FOR LEGAL ENTITY: '||D.LEGAL_ENTITY||', STATEMENT: '||D.STMTIDENTIFIER,
+            V_PROCESS,
+            SYSDATE);
+
+              V_ERROR_COUNTER := V_ERROR_COUNTER + 1;
+
+            ELSIF D.DR_SUB_ACCOUNT IS NULL THEN
+
+               INSERT INTO ATMOS_AP_ERRORS VALUES
+                    (NULL,
+               V_USER_SESSION_ID,
+               D.LEGAL_ENTITY,
+               D.SUPPLIER_INVOICE,
+               D.STMTIDENTIFIER,
+            D.STATEMENT_ID,
+             D.GLTYPE||' GL CODE-SUBACCOUNT IS NOT COMPLETE FOR LEGAL ENTITY: '||D.LEGAL_ENTITY||', STATEMENT: '||D.STMTIDENTIFIER,
+            V_PROCESS,
+            SYSDATE);
+
+              V_ERROR_COUNTER := V_ERROR_COUNTER + 1;
+
+            ELSIF D.DR_SERVICE_AREA IS NULL THEN
+
+                  INSERT INTO ATMOS_AP_ERRORS VALUES
+                    (NULL,
+               V_USER_SESSION_ID,
+               D.LEGAL_ENTITY,
+               D.SUPPLIER_INVOICE,
+               D.STMTIDENTIFIER,
+            D.STATEMENT_ID,
+             D.GLTYPE||' GL CODE-SERVICE IS NOT COMPLETE FOR LEGAL ENTITY: '||D.LEGAL_ENTITY||', STATEMENT: '||D.STMTIDENTIFIER,
+            V_PROCESS,
+            SYSDATE);
+
+            V_ERROR_COUNTER := V_ERROR_COUNTER + 1;
+
+          ELSIF D.DR_FUTURE IS NULL THEN
+
+                   INSERT INTO ATMOS_AP_ERRORS VALUES
+                    (NULL,
+               V_USER_SESSION_ID,
+               D.LEGAL_ENTITY,
+               D.SUPPLIER_INVOICE,
+               D.STMTIDENTIFIER,
+            D.STATEMENT_ID,
+             D.GLTYPE||' GL CODE-FUTURE IS NOT COMPLETE FOR LEGAL ENTITY: '||D.LEGAL_ENTITY||', STATEMENT: '||D.STMTIDENTIFIER,
+            V_PROCESS,
+            SYSDATE);
+
+             V_ERROR_COUNTER := V_ERROR_COUNTER + 1;
+
+            END IF;  -- GL ACCOUNT IS NULL
+
+   --IF V_ERROR_COUNTER = 0 THEN
+
+              SELECT COUNT(*)
+             INTO V_AP_ACCOUNT
+              FROM APPS.ATGL_CODE_COMBINATIONS_V2@ORACLEAP AP
+              WHERE AP.COMPANY = D.DR_COMPANY
+              AND AP.COST_CENTER = D.DR_COST_COMPANY
+              AND AP.ACCOUNT = D.DR_ACCOUNT
+              AND AP.SU_ACCOUNT = D.DR_SUB_ACCOUNT
+              AND AP.SERVICE_AREA = D.DR_SERVICE_AREA
+              AND AP.FUTURE_GROWTH = D.DR_FUTURE;
+
+     --V_AP_ACCOUNT := 1;  --PLEASE TAKE OUT, NOT CHECKING GL CODES IN ORACLE
+
+           IF V_AP_ACCOUNT = 0 THEN   --NOT IN ORACLE
+
+         INSERT INTO ATMOS_AP_ERRORS VALUES
+                    (NULL,
+               V_USER_SESSION_ID,
+               D.LEGAL_ENTITY,
+               D.SUPPLIER_INVOICE,
+               D.STMTIDENTIFIER,
+            D.STATEMENT_ID,
+             D.GLTYPE||' GL CODE IS NOT VALID FOR LEGAL ENTITY:'||D.LEGAL_ENTITY||', STATEMENT: '||D.STMTIDENTIFIER,
+            V_PROCESS,
+            SYSDATE);
+
+           V_ERROR_COUNTER := V_ERROR_COUNTER + 1;
+           END IF;
+         -- END IF;
+
+         END LOOP; --LOOP DETAIL
+
+     END IF;
+--END LOOP;
+
+  IF V_ERROR_COUNTER > 0 THEN
+
+        DELETE
+        FROM ATMOS_AP_DETAIL_TEMP;
+
+        --INSERT MESSAGE FOR HEADER RECORD
+        DELETE
+        FROM ATMOS_AP_HEADER_TEMP
+        WHERE LEGAL_ENTITY = H.LEGAL_ENTITY
+        AND COUNTERPARTY = H.COUNTERPARTY
+        AND STATEMENT_ID = H.STATEMENT_ID;
+
+  GOTO END_HEADER_LOOP;
+
+     ELSE
+
+      INSERT INTO ATMOS_AP_DETAIL_STAGE
+      SELECT VENDOR_ID,
+            SUPPLIER_INVOICE,
+      STMTIDENTIFIER,
+            AMOUNT,
+            STAT_AMOUNT,
+            DR_COMPANY,
+            DR_COST_COMPANY,
+            DR_ACCOUNT,
+            DR_SUB_ACCOUNT,
+            DR_SERVICE_AREA,
+   DR_FUTURE,
+            SYSDATE,
+         STATEMENT_ID,
+            ACCOUNTINGPERIOD,
+   LEGAL_ENTITY,
+   COUNTERPARTY,
+            POINT,
+            POINT_NUMBER,
+   CONTRACT,
+            DEAL,
+            PRODUCTIONPERIOD,
+            MMBTU,
+            PRICE,
+   RELATEDCHARGEID,
+   DESCRIPTION,
+   V_PROCESS
+      FROM ATMOS_AP_DETAIL_TEMP;
+
+
+    DELETE
+    FROM ATMOS_AP_DETAIL_TEMP;
+
+   END IF;
+
+<<END_HEADER_LOOP>>
+NULL;
+
+
+END LOOP; --HEADER
+
+
+ SELECT COUNT(*)
+ INTO V_HEADER_LOOP_CHECK
+ FROM ATMOS_AP_HEADER_TEMP;
+
+ IF  V_HEADER_LOOP_CHECK = 0 THEN
+
+       IF V_PROCESS = 'V' THEN --VALIDATION PROCESS
+       IF V_METHOD = 'D' THEN -- FOR DIVISION
+
+--RTC1
+       --INVALID RECORDS
+       UPDATE STATEMENT
+       SET STMTSTATUS = '1812',
+        LASTUPDATEUSER = (SELECT MAX(U.ASPUSER_ID)
+           FROM BUSINESSASSOCIATE BA,
+                     SECUREDOBJECTRIGHT SOR,
+                    aspuser U,
+
+		IDP.CSUSER CU,           --CRD.CSUSER CU,
+               IDP.CSLOGIN CLOG, 	--CRD.CSLOGIN CLOG,
+     CRD.ALIGNEUSER AU,	       
+      CRD.USERGROUPUSER UGU
+              WHERE SOR.OWNEROBJECTTYPE = -206
+                       AND SOR.SECUREDOBJECTTYPE = -201
+                      AND SOR.SECUREDOBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                      AND SOR.OWNEROBJECTID =U.ASPUSER_ID
+                      AND U.ACTIVEFLAG = 1
+          AND BA.DISPLAYFLAG = 1
+                      AND BA.BUSINESSASSOCIATEHEADER_ID = ACCOUNTINGCOMPANY
+             AND CU.EXTERNALID = V_USERNAME --USERNAMR PARAMETER ---***********
+             AND CU.ID = CLOG.CSUSERID
+
+            AND CLOG.LOGINNAME = AU.LOGINNAME             --AND CLOG.LOGINNAME = U.USERID
+	    AND AU.LOGINNAME = U.USERID --new 
+
+    AND UGU.CSUSER_ID = AU.ALIGNEUSERID	--AND UGU.CSUSER_ID = CLOG.CSUSERID
+    AND UGU.USERGROUP_ID = 1030)
+       WHERE STATEMENT_ID IN (SELECT DISTINCT STATEMENT_ID
+                              FROM ATMOS_AP_ERRORS APS
+                     WHERE APS.PROCESS = 'V'
+                      AND APS.LEGAL_ENTITY IN (SELECT DISTINCT BA.SHORTNAME
+                                              FROM GROUPNAME GN,
+                                               GROUPMEMBER GM,
+                                             BUSINESSASSOCIATE BA
+                                        WHERE GROUPDEFINITION_ID = 1103
+                                             AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                                            AND GM.MEMBEROBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                                          AND GN.DISPLAYFLAG = 1
+                                         AND GN.SHORTNAME = V_ELEMENT));
+
+   ELSIF V_METHOD = 'A' THEN
+
+--RTC1
+           UPDATE STATEMENT
+          SET STMTSTATUS = '1812',
+       LASTUPDATEUSER = (SELECT MAX(U.ASPUSER_ID)
+           FROM BUSINESSASSOCIATE BA,
+                     SECUREDOBJECTRIGHT SOR,
+                    aspuser U,
+
+	    IDP.CSUSER CU,           --CRD.CSUSER CU,
+               IDP.CSLOGIN CLOG, 	--CRD.CSLOGIN CLOG,
+     CRD.ALIGNEUSER AU,	       
+      CRD.USERGROUPUSER UGU
+              WHERE SOR.OWNEROBJECTTYPE = -206
+                       AND SOR.SECUREDOBJECTTYPE = -201
+                      AND SOR.SECUREDOBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                      AND SOR.OWNEROBJECTID =U.ASPUSER_ID
+                      AND U.ACTIVEFLAG = 1
+          AND BA.DISPLAYFLAG = 1
+                      AND BA.BUSINESSASSOCIATEHEADER_ID = ACCOUNTINGCOMPANY
+             AND CU.EXTERNALID = V_USERNAME --USERNAMR PARAMETER ---***********
+             AND CU.ID = CLOG.CSUSERID
+
+            AND CLOG.LOGINNAME = AU.LOGINNAME             --AND CLOG.LOGINNAME = U.USERID
+	    AND AU.LOGINNAME = U.USERID --new 
+
+    AND UGU.CSUSER_ID = AU.ALIGNEUSERID	--AND UGU.CSUSER_ID = CLOG.CSUSERID
+    AND UGU.USERGROUP_ID = 1030) --CHANGE STATUS TO PENDING CORRECTION
+          WHERE STATEMENT_ID IN (SELECT DISTINCT STATEMENT_ID
+                                FROM ATMOS_AP_ERRORS APS
+                       WHERE APS.PROCESS = 'V'
+                        AND APS.LEGAL_ENTITY <> 'GS-MdTx');
+
+    ELSE --VALIDATION PROCESS BY LEGAL ENTITY
+
+--RTC1
+           UPDATE STATEMENT
+          SET STMTSTATUS = '1812',
+       LASTUPDATEUSER = (SELECT MAX(U.ASPUSER_ID)
+           FROM BUSINESSASSOCIATE BA,
+                     SECUREDOBJECTRIGHT SOR,
+                    aspuser U,
+
+	    IDP.CSUSER CU,           --CRD.CSUSER CU,
+               IDP.CSLOGIN CLOG, 	--CRD.CSLOGIN CLOG,
+     CRD.ALIGNEUSER AU,	       
+      CRD.USERGROUPUSER UGU
+              WHERE SOR.OWNEROBJECTTYPE = -206
+                       AND SOR.SECUREDOBJECTTYPE = -201
+                      AND SOR.SECUREDOBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                      AND SOR.OWNEROBJECTID =U.ASPUSER_ID
+                      AND U.ACTIVEFLAG = 1
+          AND BA.DISPLAYFLAG = 1
+                      AND BA.BUSINESSASSOCIATEHEADER_ID = ACCOUNTINGCOMPANY
+             AND CU.EXTERNALID = V_USERNAME --USERNAMR PARAMETER ---***********
+             AND CU.ID = CLOG.CSUSERID
+
+            AND CLOG.LOGINNAME = AU.LOGINNAME             --AND CLOG.LOGINNAME = U.USERID
+	    AND AU.LOGINNAME = U.USERID --new 
+
+    AND UGU.CSUSER_ID = AU.ALIGNEUSERID	--AND UGU.CSUSER_ID = CLOG.CSUSERID
+    AND UGU.USERGROUP_ID = 1030)
+          WHERE STATEMENT_ID IN (SELECT DISTINCT STATEMENT_ID
+                                FROM ATMOS_AP_ERRORS APS
+                       WHERE APS.PROCESS = 'V'
+                        AND APS.LEGAL_ENTITY = V_ELEMENT);
+ END IF;
+ END IF;
+
+    INSERT INTO ATMOS_AP_ERRORS VALUES
+                    (NULL,
+               V_USER_SESSION_ID,
+               NULL,
+               NULL,
+            NULL,
+            NULL,
+            'NO VALID STATEMENT RECORDS FOR '||V_ELEMENT,
+            V_PROCESS,
+            SYSDATE);
+
+    INSERT INTO ATMOS_AP_GL_AUDIT VALUES
+        (SYSDATE,
+        V_USERNAME,
+        V_PROCESS,
+        V_METHOD,
+        V_ELEMENT,
+        'AP');
+
+      V_RETURN_ERROR := 2;
+
+   SendEmail('AP',V_PROCESS,V_METHOD,V_ELEMENT,V_RETURN_ERROR);
+   --ATMOS_INVALIDATE_TOPLINK_CACHE('STATEMENT',V_SERVLET_RESP);
+   RETURN;
+
+   END IF;
+
+--CHECK TO SEE IF DUP INVOICES ARE IN AP BATCH RUN.
+
+   FOR B IN DUPBATCH LOOP
+
+       INSERT INTO ATMOS_AP_ERRORS
+       SELECT  DISTINCT NULL,
+          V_USER_SESSION_ID,
+    AT.LEGAL_ENTITY,
+    AT.SUPPLIER_INVOICE,
+     AT.STMTIDENTIFIER,
+    AT.STATEMENT_ID,
+    'DUPLICATE VENDOR NUMBER: '||AT.VENDOR_ID||' AND EXTERNAL INVOICE NUMBER: '||AT.SUPPLIER_INVOICE||' COMBINATION EXIST FOR STATMENT NUMBER: '||AT.STMTIDENTIFIER,
+    V_PROCESS,
+    SYSDATE
+       FROM ATMOS_AP_HEADER_TEMP AT
+       WHERE AT.SUPPLIER_INVOICE = B.SUPPLIER_INVOICE
+       AND AT.VENDOR_ID = B.VENDOR_ID;
+
+    V_DUPBATCH_ROWCOUNT := SQL%ROWCOUNT;
+
+    IF V_DUPBATCH_ROWCOUNT > 0 THEN
+
+         DELETE
+         FROM ATMOS_AP_HEADER_TEMP AT
+         WHERE AT.SUPPLIER_INVOICE = B.SUPPLIER_INVOICE
+         AND AT.VENDOR_ID = B.VENDOR_ID;
+        --AND AT.STATEMENT_ID = B.STATEMENT_ID;
+
+         DELETE
+         FROM ATMOS_AP_DETAIL_STAGE AD
+         WHERE AD.VENDOR_ID = B.VENDOR_ID
+         AND AD.SUPPLIER_INVOICE = B.SUPPLIER_INVOICE;
+      --AND AD.STATEMENT_ID = B.STATEMENT_ID;
+    END IF;
+
+  END LOOP;
+
+   SELECT COUNT(*)
+ INTO V_HEADER_LOOP_CHECK
+ FROM ATMOS_AP_HEADER_TEMP;
+
+ IF  V_HEADER_LOOP_CHECK = 0 THEN
+
+       IF V_PROCESS = 'V' THEN --VALIDATION PROCESS
+       IF V_METHOD = 'D' THEN -- FOR DIVISION
+
+--RTC1
+       --INVALID RECORDS
+       UPDATE STATEMENT
+       SET STMTSTATUS = '1812',
+        LASTUPDATEUSER = (SELECT MAX(U.ASPUSER_ID)
+           FROM BUSINESSASSOCIATE BA,
+                     SECUREDOBJECTRIGHT SOR,
+                    aspuser U,
+
+		IDP.CSUSER CU,           --CRD.CSUSER CU,
+               IDP.CSLOGIN CLOG, 	--CRD.CSLOGIN CLOG,
+     CRD.ALIGNEUSER AU,	       
+      CRD.USERGROUPUSER UGU
+              WHERE SOR.OWNEROBJECTTYPE = -206
+                       AND SOR.SECUREDOBJECTTYPE = -201
+                      AND SOR.SECUREDOBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                      AND SOR.OWNEROBJECTID =U.ASPUSER_ID
+                      AND U.ACTIVEFLAG = 1
+          AND BA.DISPLAYFLAG = 1
+                      AND BA.BUSINESSASSOCIATEHEADER_ID = ACCOUNTINGCOMPANY
+             AND CU.EXTERNALID = V_USERNAME --USERNAMR PARAMETER ---***********
+             AND CU.ID = CLOG.CSUSERID
+
+            AND CLOG.LOGINNAME = AU.LOGINNAME             --AND CLOG.LOGINNAME = U.USERID
+	    AND AU.LOGINNAME = U.USERID --new 
+
+    AND UGU.CSUSER_ID = AU.ALIGNEUSERID	--AND UGU.CSUSER_ID = CLOG.CSUSERID
+    AND UGU.USERGROUP_ID = 1030)
+       WHERE STATEMENT_ID IN (SELECT DISTINCT STATEMENT_ID
+                              FROM ATMOS_AP_ERRORS APS
+                     WHERE APS.PROCESS = 'V'
+                      AND APS.LEGAL_ENTITY IN (SELECT DISTINCT BA.SHORTNAME
+                                              FROM GROUPNAME GN,
+                                               GROUPMEMBER GM,
+                                             BUSINESSASSOCIATE BA
+                                        WHERE GROUPDEFINITION_ID = 1103
+                                             AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                                            AND GM.MEMBEROBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                                          AND GN.DISPLAYFLAG = 1
+                                         AND GN.SHORTNAME = V_ELEMENT));
+
+   ELSIF V_METHOD = 'A' THEN
+
+--RTC1
+           UPDATE STATEMENT
+          SET STMTSTATUS = '1812',
+       LASTUPDATEUSER = (SELECT MAX(U.ASPUSER_ID)
+           FROM BUSINESSASSOCIATE BA,
+                     SECUREDOBJECTRIGHT SOR,
+                    aspuser U,
+
+	    IDP.CSUSER CU,           --CRD.CSUSER CU,
+     CRD.ALIGNEUSER AU,	   
+               IDP.CSLOGIN CLOG, 	--CRD.CSLOGIN CLOG,
+      CRD.USERGROUPUSER UGU
+              WHERE SOR.OWNEROBJECTTYPE = -206
+                       AND SOR.SECUREDOBJECTTYPE = -201
+                      AND SOR.SECUREDOBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                      AND SOR.OWNEROBJECTID =U.ASPUSER_ID
+                      AND U.ACTIVEFLAG = 1
+          AND BA.DISPLAYFLAG = 1
+                      AND BA.BUSINESSASSOCIATEHEADER_ID = ACCOUNTINGCOMPANY
+             AND CU.EXTERNALID = V_USERNAME --USERNAMR PARAMETER ---***********
+             AND CU.ID = CLOG.CSUSERID
+
+            AND CLOG.LOGINNAME = AU.LOGINNAME             --AND CLOG.LOGINNAME = U.USERID
+	    AND AU.LOGINNAME = U.USERID --new 
+
+    AND UGU.CSUSER_ID = AU.ALIGNEUSERID	--AND UGU.CSUSER_ID = CLOG.CSUSERID
+    AND UGU.USERGROUP_ID = 1030) --CHANGE STATUS TO PENDING CORRECTION
+          WHERE STATEMENT_ID IN (SELECT DISTINCT STATEMENT_ID
+                                FROM ATMOS_AP_ERRORS APS
+                       WHERE APS.PROCESS = 'V'
+                        AND APS.LEGAL_ENTITY <> 'GS-MdTx');
+
+    ELSE --VALIDATION PROCESS BY LEGAL ENTITY
+
+--RTC1
+           UPDATE STATEMENT
+          SET STMTSTATUS = '1812',
+       LASTUPDATEUSER = (SELECT MAX(U.ASPUSER_ID)
+           FROM BUSINESSASSOCIATE BA,
+                     SECUREDOBJECTRIGHT SOR,
+                    aspuser U,
+
+         IDP.CSUSER CU,  --CRD.CSUSER CU,
+     CRD.ALIGNEUSER AU,	   
+               IDP.CSLOGIN CLOG, 	--CRD.CSLOGIN CLOG,
+      CRD.USERGROUPUSER UGU
+              WHERE SOR.OWNEROBJECTTYPE = -206
+                       AND SOR.SECUREDOBJECTTYPE = -201
+                      AND SOR.SECUREDOBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                      AND SOR.OWNEROBJECTID =U.ASPUSER_ID
+                      AND U.ACTIVEFLAG = 1
+          AND BA.DISPLAYFLAG = 1
+                      AND BA.BUSINESSASSOCIATEHEADER_ID = ACCOUNTINGCOMPANY
+             AND CU.EXTERNALID = V_USERNAME --USERNAMR PARAMETER ---***********
+             AND CU.ID = CLOG.CSUSERID
+
+            AND CLOG.LOGINNAME = AU.LOGINNAME             --AND CLOG.LOGINNAME = U.USERID
+	    AND AU.LOGINNAME = U.USERID --new 
+
+    AND UGU.CSUSER_ID = AU.ALIGNEUSERID	--AND UGU.CSUSER_ID = CLOG.CSUSERID
+    AND UGU.USERGROUP_ID = 1030)
+          WHERE STATEMENT_ID IN (SELECT DISTINCT STATEMENT_ID
+                                FROM ATMOS_AP_ERRORS APS
+                       WHERE APS.PROCESS = 'V'
+                        AND APS.LEGAL_ENTITY = V_ELEMENT);
+ END IF;
+ END IF;
+
+    INSERT INTO ATMOS_AP_ERRORS VALUES
+                    (NULL,
+               V_USER_SESSION_ID,
+               NULL,
+               NULL,
+            NULL,
+            NULL,
+            'NO VALID STATEMENT RECORDS FOR '||V_ELEMENT,
+            V_PROCESS,
+            SYSDATE);
+
+
+    INSERT INTO ATMOS_AP_GL_AUDIT VALUES
+        (SYSDATE,
+        V_USERNAME,
+        V_PROCESS,
+        V_METHOD,
+        V_ELEMENT,
+        'AP');
+
+      V_RETURN_ERROR := 2;
+
+   SendEmail('AP',V_PROCESS,V_METHOD,V_ELEMENT,V_RETURN_ERROR);
+   --ATMOS_INVALIDATE_TOPLINK_CACHE('STATEMENT',V_SERVLET_RESP);
+   RETURN;
+
+   END IF;
+
+
+ FOR P IN PPABATCH LOOP
+
+      --GET ORIGINAL FROM BATCH RECORDS
+
+     SELECT COUNT(*)
+   INTO V_ORGPPABATCH_ROWCOUNT
+   FROM ATMOS_AP_DETAIL_STAGE ADS,
+       CHARGE C
+   WHERE ADS.STATEMENT_ID = C.STATEMENTID
+     AND C.CHARGE_ID = P.RELATEDCHARGEID;
+
+   --GET ORIGINAL FROM PREVIOUSLY PROCESSED RECORDS
+
+   IF V_ORGPPABATCH_ROWCOUNT = 0 THEN
+
+   SELECT COUNT(*)
+   INTO V_ORGPPABATCH_ROWCOUNT
+   FROM CHARGE C
+   WHERE C.CHARGE_ID = P.RELATEDCHARGEID
+  AND C.POSTEDDATE <> TO_DATE('01-JAN-3000','DD-MON-YYYY')
+   AND POSTEDDATE IS NOT NULL;
+
+   END IF;
+
+   --GET REVERSAL FROM BATCH
+
+   SELECT COUNT(*)
+   INTO V_REVERPPABATCH_ROWCOUNT
+   FROM ATMOS_AP_DETAIL_STAGE ADS
+   WHERE ADS.RELATEDCHARGEID = P.RELATEDCHARGEID
+     AND UPPER(ADS.DESCRIPTION) LIKE 'REVERSAL%';
+
+   --GET REVERSAL FROM PREVIOUSLY PROCESSED RECORDS
+
+   IF V_REVERPPABATCH_ROWCOUNT = 0 THEN
+
+   SELECT COUNT(*)
+   INTO V_REVERPPABATCH_ROWCOUNT
+   FROM CHARGE C
+   WHERE C.RELATEDCHARGEID = P.RELATEDCHARGEID
+    AND C.POSTEDDATE <> TO_DATE('01-JAN-3000','DD-MON-YYYY')
+     AND POSTEDDATE IS NOT NULL
+     AND UPPER(C.DESCRIPTION) LIKE 'REVERSAL%';
+
+   END IF;
+
+   --GET REVISION FROM BATCH
+
+   SELECT COUNT(*)
+   INTO V_REVISPPABATCH_ROWCOUNT
+   FROM ATMOS_AP_DETAIL_STAGE ADS
+   WHERE ADS.RELATEDCHARGEID = P.RELATEDCHARGEID
+     AND UPPER(ADS.DESCRIPTION) LIKE 'REVISED%';
+
+   --GET REVISION FROM PREVIOUSLY PROCESSED RECORDS
+
+   IF V_REVISPPABATCH_ROWCOUNT = 0 THEN
+
+   SELECT COUNT(*)
+   INTO V_REVISPPABATCH_ROWCOUNT
+   FROM CHARGE C
+   WHERE C.RELATEDCHARGEID = P.RELATEDCHARGEID
+     AND C.POSTEDDATE <> TO_DATE('01-JAN-3000','DD-MON-YYYY')
+     AND POSTEDDATE IS NOT NULL
+     AND UPPER(C.DESCRIPTION) LIKE 'REVISED%';
+
+   END IF;
+--***************************************************************************************************************************
+
+   IF V_ORGPPABATCH_ROWCOUNT = 0 AND V_REVERPPABATCH_ROWCOUNT <> 0 THEN
+
+   INSERT INTO ATMOS_AP_ERRORS VALUES
+                    (NULL,
+               V_USER_SESSION_ID,
+               P.LEGAL_ENTITY,
+               P.SUPPLIER_INVOICE,
+               P.STMTIDENTIFIER,
+            P.STATEMENT_ID,
+            'PPA RECORDS FROM STATEMENT '||P.STMTIDENTIFIER||' IS INVALID DUE TO NO ORIGINAL AND REVERSAL BEING VALID',
+            V_PROCESS,
+            SYSDATE);
+   DELETE
+   FROM ATMOS_AP_DETAIL_STAGE ADS
+   WHERE ADS.STATEMENT_ID = P.STATEMENT_ID;
+
+   DELETE
+   FROM ATMOS_AP_HEADER_TEMP AHT
+   WHERE AHT.STATEMENT_ID = P.STATEMENT_ID;
+
+   GOTO END_PPA_LOOP;
+
+  ELSIF V_ORGPPABATCH_ROWCOUNT <> 0 AND V_REVERPPABATCH_ROWCOUNT = 0 THEN
+
+      INSERT INTO ATMOS_AP_ERRORS VALUES
+                    (NULL,
+               V_USER_SESSION_ID,
+               P.LEGAL_ENTITY,
+               P.SUPPLIER_INVOICE,
+               P.STMTIDENTIFIER,
+            P.STATEMENT_ID,
+            'THE REVISION RECORD FROM STATEMENT'||P.STMTIDENTIFIER||' IS INVALID DUE TO NO REVERSAL RECORD',
+            V_PROCESS,
+            SYSDATE);
+
+         DELETE
+         FROM ATMOS_AP_DETAIL_STAGE ADS
+         WHERE ADS.STATEMENT_ID = P.STATEMENT_ID;
+
+         DELETE
+         FROM ATMOS_AP_HEADER_TEMP AHT
+         WHERE AHT.STATEMENT_ID = P.STATEMENT_ID;
+
+        GOTO END_PPA_LOOP;
+
+     END IF;
+
+  <<END_PPA_LOOP>>
+  NULL;
+
+ END LOOP;
+
+SELECT COUNT(*)
+ INTO V_HEADER_LOOP_CHECK
+ FROM ATMOS_AP_HEADER_TEMP;
+
+ IF  V_HEADER_LOOP_CHECK = 0 THEN
+
+       IF V_PROCESS = 'V' THEN --VALIDATION PROCESS
+       IF V_METHOD = 'D' THEN -- FOR DIVISION
+
+--RTC1
+       --INVALID RECORDS
+       UPDATE STATEMENT
+       SET STMTSTATUS = '1812',
+        LASTUPDATEUSER = (SELECT MAX(U.ASPUSER_ID)
+           FROM BUSINESSASSOCIATE BA,
+                     SECUREDOBJECTRIGHT SOR,
+                    aspuser U,
+           IDP.CSUSER CU, --CRD.CSUSER CU,
+               IDP.CSLOGIN CLOG, 	--CRD.CSLOGIN CLOG,
+     CRD.ALIGNEUSER AU,	       
+      CRD.USERGROUPUSER UGU
+              WHERE SOR.OWNEROBJECTTYPE = -206
+                       AND SOR.SECUREDOBJECTTYPE = -201
+                      AND SOR.SECUREDOBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                      AND SOR.OWNEROBJECTID =U.ASPUSER_ID
+                      AND U.ACTIVEFLAG = 1
+          AND BA.DISPLAYFLAG = 1
+                      AND BA.BUSINESSASSOCIATEHEADER_ID = ACCOUNTINGCOMPANY
+             AND CU.EXTERNALID = V_USERNAME --USERNAMR PARAMETER ---***********
+             AND CU.ID = CLOG.CSUSERID
+
+            AND CLOG.LOGINNAME = AU.LOGINNAME             --AND CLOG.LOGINNAME = U.USERID
+	    AND AU.LOGINNAME = U.USERID --new 
+
+    AND UGU.CSUSER_ID = AU.ALIGNEUSERID	--AND UGU.CSUSER_ID = CLOG.CSUSERID
+    AND UGU.USERGROUP_ID = 1030)
+       WHERE STATEMENT_ID IN (SELECT DISTINCT STATEMENT_ID
+                              FROM ATMOS_AP_ERRORS APS
+                     WHERE APS.PROCESS = 'V'
+                      AND APS.LEGAL_ENTITY IN (SELECT DISTINCT BA.SHORTNAME
+                                              FROM GROUPNAME GN,
+                                               GROUPMEMBER GM,
+                                             BUSINESSASSOCIATE BA
+                                        WHERE GROUPDEFINITION_ID = 1103
+                                             AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                                            AND GM.MEMBEROBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                                          AND GN.DISPLAYFLAG = 1
+                                         AND GN.SHORTNAME = V_ELEMENT));
+
+   ELSIF V_METHOD = 'A' THEN
+
+--RTC1
+           UPDATE STATEMENT
+          SET STMTSTATUS = '1812',
+       LASTUPDATEUSER = (SELECT MAX(U.ASPUSER_ID)
+           FROM BUSINESSASSOCIATE BA,
+                     SECUREDOBJECTRIGHT SOR,
+                    aspuser U,
+           IDP.CSUSER CU, -- CRD.CSUSER CU,
+               IDP.CSLOGIN CLOG, 	--CRD.CSLOGIN CLOG,
+     CRD.ALIGNEUSER AU,	       
+      CRD.USERGROUPUSER UGU
+              WHERE SOR.OWNEROBJECTTYPE = -206
+                       AND SOR.SECUREDOBJECTTYPE = -201
+                      AND SOR.SECUREDOBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                      AND SOR.OWNEROBJECTID =U.ASPUSER_ID
+                      AND U.ACTIVEFLAG = 1
+          AND BA.DISPLAYFLAG = 1
+                      AND BA.BUSINESSASSOCIATEHEADER_ID = ACCOUNTINGCOMPANY
+             AND CU.EXTERNALID = V_USERNAME --USERNAMR PARAMETER ---***********
+             AND CU.ID = CLOG.CSUSERID
+
+            AND CLOG.LOGINNAME = AU.LOGINNAME             --AND CLOG.LOGINNAME = U.USERID
+	    AND AU.LOGINNAME = U.USERID --new 
+
+    AND UGU.CSUSER_ID = AU.ALIGNEUSERID	--AND UGU.CSUSER_ID = CLOG.CSUSERID
+    AND UGU.USERGROUP_ID = 1030)--CHANGE STATUS TO PENDING CORRECTION
+          WHERE STATEMENT_ID IN (SELECT DISTINCT STATEMENT_ID
+                                FROM ATMOS_AP_ERRORS APS
+                       WHERE APS.PROCESS = 'V'
+                        AND APS.LEGAL_ENTITY <> 'GS-MdTx');
+
+    ELSE --VALIDATION PROCESS BY LEGAL ENTITY
+
+--RTC1
+           UPDATE STATEMENT
+          SET STMTSTATUS = '1812',
+       LASTUPDATEUSER = (SELECT MAX(U.ASPUSER_ID)
+           FROM BUSINESSASSOCIATE BA,
+                     SECUREDOBJECTRIGHT SOR,
+                    aspuser U,
+           IDP.CSUSER CU, -- CRD.CSUSER CU,
+               IDP.CSLOGIN CLOG, 	--CRD.CSLOGIN CLOG,
+     CRD.ALIGNEUSER AU,	       
+      CRD.USERGROUPUSER UGU
+              WHERE SOR.OWNEROBJECTTYPE = -206
+                       AND SOR.SECUREDOBJECTTYPE = -201
+                      AND SOR.SECUREDOBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                      AND SOR.OWNEROBJECTID =U.ASPUSER_ID
+                      AND U.ACTIVEFLAG = 1
+          AND BA.DISPLAYFLAG = 1
+                      AND BA.BUSINESSASSOCIATEHEADER_ID = ACCOUNTINGCOMPANY
+             AND CU.EXTERNALID = V_USERNAME --USERNAMR PARAMETER ---***********
+             AND CU.ID = CLOG.CSUSERID
+
+            AND CLOG.LOGINNAME = AU.LOGINNAME             --AND CLOG.LOGINNAME = U.USERID
+	    AND AU.LOGINNAME = U.USERID --new 
+
+    AND UGU.CSUSER_ID = AU.ALIGNEUSERID	--AND UGU.CSUSER_ID = CLOG.CSUSERID
+    AND UGU.USERGROUP_ID = 1030)
+          WHERE STATEMENT_ID IN (SELECT DISTINCT STATEMENT_ID
+                                FROM ATMOS_AP_ERRORS APS
+                       WHERE APS.PROCESS = 'V'
+                        AND APS.LEGAL_ENTITY = V_ELEMENT);
+ END IF;
+ END IF;
+
+
+    INSERT INTO ATMOS_AP_ERRORS VALUES
+                    (NULL,
+               V_USER_SESSION_ID,
+               NULL,
+               NULL,
+            NULL,
+            NULL,
+            'NO VALID STATEMENT RECORDS FOR '||V_ELEMENT,
+            V_PROCESS,
+            SYSDATE);
+
+
+    INSERT INTO ATMOS_AP_GL_AUDIT VALUES
+        (SYSDATE,
+        V_USERNAME,
+        V_PROCESS,
+        V_METHOD,
+        V_ELEMENT,
+        'AP');
+
+      V_RETURN_ERROR := 2;
+
+   SendEmail('AP',V_PROCESS,V_METHOD,V_ELEMENT,V_RETURN_ERROR);
+   --ATMOS_INVALIDATE_TOPLINK_CACHE('STATEMENT',V_SERVLET_RESP);
+
+   RETURN;
+
+   END IF;
+
+-- INSERT VALID STATEMENT RECORDS FROM THE HEADER TEMP TABLE INTO THE HEADER STAGE TABLES
+
+-- 6.1 2/21/2014 Justin Leger Changed to SUM all charges for a stetement  before inserting into the 'ATMOS_AP_STAGE' table.
+        INSERT INTO ATMOS_AP_STAGE
+        SELECT
+          APHT.VENDOR_ID,
+          APHT.SUPPLIER_INVOICE,
+          APHT.INVOICE_DATE,
+          APHT.ACCOUNTINGPERIOD,
+          APHT.VENDOR_SITE_CODE,
+          SUM(C.STMTAMOUNT) STATEMENT_TOTAL,
+          APHT.PAYMENT_METHOD,
+          APHT.FIRST_APPROVER,
+          APHT.PAYMENT_DATE,
+          APHT.COUNTERPARTY,
+          APHT.LEGAL_ENTITY,
+          APHT.STMTIDENTIFIER,
+          APHT.STATEMENT_ID,
+          V_PROCESS,
+          SYSDATE
+        FROM ATMOS_AP_HEADER_TEMP APHT
+        JOIN CHARGE C ON C.STATEMENTID = APHT.STATEMENT_ID
+        WHERE C.STATEMENTIMPACT = -5002412 
+        GROUP BY
+          APHT.VENDOR_ID,
+          APHT.SUPPLIER_INVOICE,
+          APHT.INVOICE_DATE,
+          APHT.ACCOUNTINGPERIOD,
+          APHT.VENDOR_SITE_CODE,
+          APHT.PAYMENT_METHOD,
+          APHT.FIRST_APPROVER,
+          APHT.PAYMENT_DATE,
+          APHT.COUNTERPARTY,
+          APHT.LEGAL_ENTITY,
+          APHT.STMTIDENTIFIER,
+          APHT.STATEMENT_ID,
+          V_PROCESS,
+          SYSDATE;
+
+    IF V_PROCESS = 'P' THEN --PRELIMINARY
+
+     IF V_METHOD = 'D' THEN --DIVISION
+
+    SELECT COUNT(*)
+    INTO V_ERROR_RECORDS
+    FROM ATMOS_AP_ERRORS AAE
+      WHERE AAE.PROCESS = 'P'
+      AND AAE.LEGAL_ENTITY IN (SELECT DISTINCT BA.SHORTNAME
+                      FROM GROUPNAME GN,
+                               GROUPMEMBER GM,
+                             BUSINESSASSOCIATE BA
+                     WHERE GROUPDEFINITION_ID = 1103
+                             AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                             AND GM.MEMBEROBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                          AND GN.DISPLAYFLAG = 1
+                          AND GN.SHORTNAME = V_ELEMENT);
+
+     IF V_ERROR_RECORDS > 0 THEN
+        V_RETURN_ERROR := 1;
+     ELSE
+         V_RETURN_ERROR := 0;
+     END IF;
+
+  ELSIF V_METHOD = 'A' THEN
+
+    SELECT COUNT(*)
+    INTO V_ERROR_RECORDS
+    FROM ATMOS_AP_ERRORS AAE
+       WHERE PROCESS = 'P'
+          AND AAE.LEGAL_ENTITY <> 'GS-Mid-Tex';
+
+
+     IF V_ERROR_RECORDS > 0 THEN
+        V_RETURN_ERROR := 1;
+     ELSE
+         V_RETURN_ERROR := 0;
+     END IF;
+
+   ELSE --PRELIMINARY BY LEGAL ENTITY
+
+      SELECT COUNT(*)
+      INTO V_ERROR_RECORDS
+      FROM ATMOS_AP_ERRORS AAE
+      WHERE PROCESS = 'P'
+       AND AAE.LEGAL_ENTITY = V_ELEMENT;
+
+
+    IF V_ERROR_RECORDS > 0 THEN
+        V_RETURN_ERROR := 1;
+     ELSE
+         V_RETURN_ERROR := 0;
+     END IF;
+  END IF;
+
+    --CALL EMAIL PROCEDURE
+
+ ELSIF V_PROCESS = 'V' THEN --VAILDATION
+
+ --update record status
+ IF V_METHOD = 'D' THEN  --DIVISION
+
+--RTC1
+       --VALID RECORDS
+    UPDATE STATEMENT
+    SET STMTSTATUS = '1811',
+  LASTUPDATEUSER = (SELECT MAX(U.ASPUSER_ID)
+           FROM BUSINESSASSOCIATE BA,
+                     SECUREDOBJECTRIGHT SOR,
+                    aspuser U,
+           IDP.CSUSER CU, -- CRD.CSUSER CU,
+               IDP.CSLOGIN CLOG, 	--CRD.CSLOGIN CLOG,
+     CRD.ALIGNEUSER AU,	       
+      CRD.USERGROUPUSER UGU
+              WHERE SOR.OWNEROBJECTTYPE = -206
+                       AND SOR.SECUREDOBJECTTYPE = -201
+                      AND SOR.SECUREDOBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                      AND SOR.OWNEROBJECTID =U.ASPUSER_ID
+                      AND U.ACTIVEFLAG = 1
+          AND BA.DISPLAYFLAG = 1
+                      AND BA.BUSINESSASSOCIATEHEADER_ID = ACCOUNTINGCOMPANY
+             AND CU.EXTERNALID = V_USERNAME --USERNAMR PARAMETER ---***********
+             AND CU.ID = CLOG.CSUSERID
+
+            AND CLOG.LOGINNAME = AU.LOGINNAME             --AND CLOG.LOGINNAME = U.USERID
+	    AND AU.LOGINNAME = U.USERID --new 
+
+    AND UGU.CSUSER_ID = AU.ALIGNEUSERID	--AND UGU.CSUSER_ID = CLOG.CSUSERID
+    AND UGU.USERGROUP_ID = 1030)
+    WHERE STATEMENT_ID IN (SELECT DISTINCT STATEMENT_ID
+                 FROM ATMOS_AP_STAGE APS
+           WHERE APS.PROCESS = 'V'
+             AND APS.LEGAL_ENTITY IN (SELECT DISTINCT BA.SHORTNAME
+                            FROM GROUPNAME GN,
+                                      GROUPMEMBER GM,
+                                   BUSINESSASSOCIATE BA
+                             WHERE GROUPDEFINITION_ID = 1103
+                                    AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                                  AND GM.MEMBEROBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                               AND GN.DISPLAYFLAG = 1
+                               AND GN.SHORTNAME = V_ELEMENT));
+
+--RTC1
+    --INVALID RECORDS
+    UPDATE STATEMENT
+    SET STMTSTATUS = '1812',
+  LASTUPDATEUSER = (SELECT MAX(U.ASPUSER_ID)
+           FROM BUSINESSASSOCIATE BA,
+                     SECUREDOBJECTRIGHT SOR,
+                    aspuser U,
+           IDP.CSUSER CU, --CRD.CSUSER CU,
+     CRD.ALIGNEUSER AU,	   
+               IDP.CSLOGIN CLOG, 	--CRD.CSLOGIN CLOG,
+      CRD.USERGROUPUSER UGU
+              WHERE SOR.OWNEROBJECTTYPE = -206
+                       AND SOR.SECUREDOBJECTTYPE = -201
+                      AND SOR.SECUREDOBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                      AND SOR.OWNEROBJECTID =U.ASPUSER_ID
+                      AND U.ACTIVEFLAG = 1
+          AND BA.DISPLAYFLAG = 1
+                      AND BA.BUSINESSASSOCIATEHEADER_ID = ACCOUNTINGCOMPANY
+             AND CU.EXTERNALID = V_USERNAME --USERNAMR PARAMETER ---***********
+             AND CU.ID = CLOG.CSUSERID
+
+            AND CLOG.LOGINNAME = AU.LOGINNAME             --AND CLOG.LOGINNAME = U.USERID
+	    AND AU.LOGINNAME = U.USERID --new 
+
+    AND UGU.CSUSER_ID = AU.ALIGNEUSERID	--AND UGU.CSUSER_ID = CLOG.CSUSERID
+    AND UGU.USERGROUP_ID = 1030)
+    WHERE STATEMENT_ID IN (SELECT DISTINCT STATEMENT_ID
+                 FROM ATMOS_AP_ERRORS APS
+           WHERE APS.PROCESS = 'V'
+             AND APS.LEGAL_ENTITY IN (SELECT DISTINCT BA.SHORTNAME
+                            FROM GROUPNAME GN,
+                                      GROUPMEMBER GM,
+                                   BUSINESSASSOCIATE BA
+                             WHERE GROUPDEFINITION_ID = 1103
+                                    AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                                  AND GM.MEMBEROBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                               AND GN.DISPLAYFLAG = 1
+                               AND GN.SHORTNAME = V_ELEMENT));
+
+    SELECT COUNT(*)
+    INTO V_ERROR_RECORDS
+    FROM ATMOS_AP_ERRORS AAE
+      WHERE PROCESS = 'V'
+      AND AAE.LEGAL_ENTITY IN (SELECT DISTINCT BA.SHORTNAME
+                      FROM GROUPNAME GN,
+                               GROUPMEMBER GM,
+                             BUSINESSASSOCIATE BA
+                     WHERE GROUPDEFINITION_ID = 1103
+                             AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                             AND GM.MEMBEROBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                          AND GN.DISPLAYFLAG = 1
+                          AND GN.SHORTNAME = V_ELEMENT);
+
+     IF V_ERROR_RECORDS > 0 THEN
+        V_RETURN_ERROR := 1;
+     ELSE
+         V_RETURN_ERROR := 0;
+     END IF;
+
+
+   ELSIF V_METHOD = 'A' THEN    --VALIDATION FOR ALL
+
+--RTC1
+      UPDATE STATEMENT
+       SET STMTSTATUS = '1811',
+        LASTUPDATEUSER = (SELECT MAX(U.ASPUSER_ID)
+           FROM BUSINESSASSOCIATE BA,
+                     SECUREDOBJECTRIGHT SOR,
+                    aspuser U,
+           IDP.CSUSER CU, --CRD.CSUSER CU,
+               IDP.CSLOGIN CLOG, 	--CRD.CSLOGIN CLOG,
+     CRD.ALIGNEUSER AU,	       
+      CRD.USERGROUPUSER UGU
+              WHERE SOR.OWNEROBJECTTYPE = -206
+                       AND SOR.SECUREDOBJECTTYPE = -201
+                      AND SOR.SECUREDOBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                      AND SOR.OWNEROBJECTID =U.ASPUSER_ID
+                      AND U.ACTIVEFLAG = 1
+          AND BA.DISPLAYFLAG = 1
+                      AND BA.BUSINESSASSOCIATEHEADER_ID = ACCOUNTINGCOMPANY
+             AND CU.EXTERNALID = V_USERNAME --USERNAMR PARAMETER ---***********
+             AND CU.ID = CLOG.CSUSERID
+
+            AND CLOG.LOGINNAME = AU.LOGINNAME             --AND CLOG.LOGINNAME = U.USERID
+	    AND AU.LOGINNAME = U.USERID --new 
+
+    AND UGU.CSUSER_ID = AU.ALIGNEUSERID	--AND UGU.CSUSER_ID = CLOG.CSUSERID
+    AND UGU.USERGROUP_ID = 1030) --CHECK STATEMENT STATUS TO BE PENDING FINAL
+       WHERE STATEMENT_ID IN (SELECT DISTINCT STATEMENT_ID
+                    FROM ATMOS_AP_STAGE APS
+              WHERE APS.PROCESS = 'V'
+                AND APS.LEGAL_ENTITY <> 'GS-MdTx');
+
+--RTC1
+      UPDATE STATEMENT
+       SET STMTSTATUS = '1812',
+        LASTUPDATEUSER = (SELECT MAX(U.ASPUSER_ID)
+           FROM BUSINESSASSOCIATE BA,
+                     SECUREDOBJECTRIGHT SOR,
+                    aspuser U,
+           IDP.CSUSER CU, --CRD.CSUSER CU,
+               IDP.CSLOGIN CLOG, 	--CRD.CSLOGIN CLOG,
+     CRD.ALIGNEUSER AU,	       
+      CRD.USERGROUPUSER UGU
+              WHERE SOR.OWNEROBJECTTYPE = -206
+                       AND SOR.SECUREDOBJECTTYPE = -201
+                      AND SOR.SECUREDOBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                      AND SOR.OWNEROBJECTID =U.ASPUSER_ID
+                      AND U.ACTIVEFLAG = 1
+          AND BA.DISPLAYFLAG = 1
+                      AND BA.BUSINESSASSOCIATEHEADER_ID = ACCOUNTINGCOMPANY
+             AND CU.EXTERNALID = V_USERNAME --USERNAMR PARAMETER ---***********
+             AND CU.ID = CLOG.CSUSERID
+
+            AND CLOG.LOGINNAME = AU.LOGINNAME             --AND CLOG.LOGINNAME = U.USERID
+	    AND AU.LOGINNAME = U.USERID --new 
+
+    AND UGU.CSUSER_ID = AU.ALIGNEUSERID	--AND UGU.CSUSER_ID = CLOG.CSUSERID
+    AND UGU.USERGROUP_ID = 1030)
+       WHERE STATEMENT_ID IN (SELECT DISTINCT STATEMENT_ID
+                    FROM ATMOS_AP_ERRORS APS
+              WHERE APS.PROCESS = 'V'
+                AND APS.LEGAL_ENTITY <> 'GS-MdTx');
+
+      SELECT COUNT(*)
+      INTO V_ERROR_RECORDS
+      FROM ATMOS_AP_ERRORS AAE
+      WHERE PROCESS = 'V'
+         AND AAE.LEGAL_ENTITY <> 'GS-Md-Tx';
+
+
+      IF V_ERROR_RECORDS > 0 THEN
+         V_RETURN_ERROR := 1;
+      ELSE
+          V_RETURN_ERROR := 0;
+      END IF;
+
+   ELSE  --VALIDATION LEGAL ENTITY
+
+--RTC1
+      UPDATE STATEMENT
+       SET STMTSTATUS = '1811',
+        LASTUPDATEUSER = (SELECT MAX(U.ASPUSER_ID)
+           FROM BUSINESSASSOCIATE BA,
+                     SECUREDOBJECTRIGHT SOR,
+                    aspuser U,
+           IDP.CSUSER CU, --CRD.CSUSER CU,
+               IDP.CSLOGIN CLOG, 	--CRD.CSLOGIN CLOG,
+     CRD.ALIGNEUSER AU,	       
+      CRD.USERGROUPUSER UGU
+              WHERE SOR.OWNEROBJECTTYPE = -206
+                       AND SOR.SECUREDOBJECTTYPE = -201
+                      AND SOR.SECUREDOBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                      AND SOR.OWNEROBJECTID =U.ASPUSER_ID
+                      AND U.ACTIVEFLAG = 1
+          AND BA.DISPLAYFLAG = 1
+                      AND BA.BUSINESSASSOCIATEHEADER_ID = ACCOUNTINGCOMPANY
+             AND CU.EXTERNALID = V_USERNAME --USERNAMR PARAMETER ---***********
+             AND CU.ID = CLOG.CSUSERID
+
+            AND CLOG.LOGINNAME = AU.LOGINNAME             --AND CLOG.LOGINNAME = U.USERID
+	    AND AU.LOGINNAME = U.USERID --new 
+
+    AND UGU.CSUSER_ID = AU.ALIGNEUSERID	--AND UGU.CSUSER_ID = CLOG.CSUSERID
+    AND UGU.USERGROUP_ID = 1030)
+       WHERE STATEMENT_ID IN (SELECT DISTINCT STATEMENT_ID
+                    FROM ATMOS_AP_STAGE APS
+              WHERE APS.PROCESS = 'V'
+                AND APS.LEGAL_ENTITY = V_ELEMENT);
+
+--RTC1
+      UPDATE STATEMENT
+       SET STMTSTATUS = '1812',
+        LASTUPDATEUSER = (SELECT MAX(U.ASPUSER_ID)
+           FROM BUSINESSASSOCIATE BA,
+                     SECUREDOBJECTRIGHT SOR,
+                    aspuser U,
+           IDP.CSUSER CU, --CRD.CSUSER CU,
+               IDP.CSLOGIN CLOG, 	--CRD.CSLOGIN CLOG,
+     CRD.ALIGNEUSER AU,	       
+      CRD.USERGROUPUSER UGU
+              WHERE SOR.OWNEROBJECTTYPE = -206
+                       AND SOR.SECUREDOBJECTTYPE = -201
+                      AND SOR.SECUREDOBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                      AND SOR.OWNEROBJECTID =U.ASPUSER_ID
+                      AND U.ACTIVEFLAG = 1
+          AND BA.DISPLAYFLAG = 1
+                      AND BA.BUSINESSASSOCIATEHEADER_ID = ACCOUNTINGCOMPANY
+             AND CU.EXTERNALID = V_USERNAME --USERNAMR PARAMETER ---***********
+             AND CU.ID = CLOG.CSUSERID
+
+            AND CLOG.LOGINNAME = AU.LOGINNAME             --AND CLOG.LOGINNAME = U.USERID
+	    AND AU.LOGINNAME = U.USERID --new 
+
+    AND UGU.CSUSER_ID = AU.ALIGNEUSERID	--AND UGU.CSUSER_ID = CLOG.CSUSERID
+    AND UGU.USERGROUP_ID = 1030)
+       WHERE STATEMENT_ID IN (SELECT DISTINCT STATEMENT_ID
+                    FROM ATMOS_AP_ERRORS APS
+              WHERE APS.PROCESS = 'V'
+                AND APS.LEGAL_ENTITY = V_ELEMENT);
+
+      SELECT COUNT(*)
+      INTO V_ERROR_RECORDS
+      FROM ATMOS_AP_ERRORS AAE
+      WHERE PROCESS = 'V'
+         AND AAE.LEGAL_ENTITY = V_ELEMENT;
+
+
+      IF V_ERROR_RECORDS > 0 THEN
+         V_RETURN_ERROR := 1;
+      ELSE
+          V_RETURN_ERROR := 0;
+      END IF;
+
+   END IF;
+
+
+ --UPDATE ERROR MESSAGES
+
+ ELSE ---FINAL PROCESS
+
+   IF V_METHOD = 'D' THEN
+
+      INSERT INTO ATMOS.ATAP_INVOICE_DISTRIBUTIONS@ORACLEAP
+      (SUPPLIER_NUMBER,
+      INVOICE_NUM,
+      AMOUNT,
+      STAT_AMOUNT,
+      DESCRIPTION,
+      DR_COMPANY,
+      DR_COST_CENTER,
+      DR_ACCOUNT,
+      DR_SUB_ACCOUNT,
+      DR_SERVICE_AREA,
+      CREATION_DATE,
+      INVOICE_ID,
+      DIST_CODE_COMBINATION_ID,
+      GL_DATE,
+      ATTRIBUTE_CATEGORY,
+      ATTRIBUTE1,
+      ATTRIBUTE2,
+      ATTRIBUTE3,
+      ATTRIBUTE4,
+      ATTRIBUTE5,
+      ATTRIBUTE6,
+      ATTRIBUTE7,
+      ATTRIBUTE8,
+      ATTRIBUTE9,
+      ATTRIBUTE10,
+      ATTRIBUTE11,
+      ATTRIBUTE12,
+      ATTRIBUTE13,
+      ATTRIBUTE14,
+      ATTRIBUTE15,
+      ERROR_FLAG,
+      ERROR_MESSAGE,
+      LINE_NUMBER,
+      PROJECT_NUMBER,
+      TASK_NUMBER,
+      EXPENDITURE_TYPE,
+      EXPENDITURE_ITEM_DATE,
+      EXPENDITURE_COST_CENTER)
+      SELECT ADS.VENDOR_ID,
+       ADS.SUPPLIER_INVOICE,
+       ADS.AMOUNT,
+       NULL, --STAT AMOUNT
+       NULL, --DESCRIPTION
+       ADS.DR_COMPANY,
+       ADS.DR_COST_CENTER,
+       ADS.DR_ACCOUNT,
+       ADS.DR_SUB_ACCOUNT,
+       ADS.DR_SERVICE_AREA,
+       SYSDATE,
+       NULL, --INVOICE_ID
+       NULL, --DIST_CODE_COMBINATION_ID
+       ADS.ACCOUNTINGPERIOD,
+       'ALIGNE', --ATTRIBUTE CATEGORY
+       NULL, --ATTRIBUTE 1
+       NULL, --ATTRIBUTE 2
+       NULL, --ATTRIBUTE 3
+       NULL, --ATTRIBUTE 4
+       NULL, --ATTRIBUTE 5
+       NULL, --ATTRIBUTE 6
+       ADS.POINT,
+       ADS.POINT_NUMBER,
+       ADS.CONTRACT,
+       ADS.DEAL,
+       ADS.PRODUCTIONPERIOD,
+       ADS.MMBTU,
+       ADS.PRICE,
+       NULL, --ATTRIBUTE 14
+       NULL, --ATTRIBUTE 15
+       NULL, --ERROR FLAG
+       NULL, --ERROR_MESSAGE
+       NULL, --LINE_NUMBER
+       NULL, --PROJECT NUMBER
+       NULL,  --TASK NUMBER
+       NULL,
+       NULL,
+       NULL
+   FROM ATMOS_AP_DETAIL_STAGE ADS,ATMOS_AP_STAGE AAS
+   WHERE ADS.PROCESS = V_PROCESS
+   AND ADS.LEGAL_ENTITY IN (SELECT DISTINCT BA.SHORTNAME
+                       FROM GROUPNAME GN,
+                             GROUPMEMBER GM,
+                            BUSINESSASSOCIATE BA
+                     WHERE GROUPDEFINITION_ID = 1103
+                            AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                            AND GM.MEMBEROBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                            AND GN.DISPLAYFLAG = 1
+                            AND GN.SHORTNAME = V_ELEMENT)
+  AND ADS.STMTIDENTIFIER = AAS.STMTIDENTIFIER
+  AND ((AAS.LEGAL_ENTITY IN (SELECT DISTINCT DESCRIPTION
+                 FROM ATMOS_CUSTOM
+         WHERE APPLICATION = 'EXCLUDE FROM AP INTERFACE'
+         AND RECORD_LEVEL = 'COUNTERPARTY') AND AAS.STATEMENT_TOTAL <> 0) OR (AAS.LEGAL_ENTITY NOT IN (SELECT DISTINCT DESCRIPTION
+                  FROM ATMOS_CUSTOM
+         WHERE APPLICATION = 'EXCLUDE FROM AP INTERFACE'
+         AND RECORD_LEVEL = 'COUNTERPARTY')));
+
+   INSERT INTO ATMOS_AP_ERRORS
+   SELECT DISTINCT NULL,
+       V_USER_SESSION_ID,
+       ADS.LEGAL_ENTITY,    ---HOW TO MAKE SURE YOU ONLY INCLUDED THE NEW RECORDS
+       ADS.SUPPLIER_INVOICE,
+       ADS.STMTIDENTIFIER,
+       ADS.STATEMENT_ID,
+       APD.ERROR_MESSAGE,
+       V_PROCESS,
+       SYSDATE
+   FROM ATMOS.ATAP_INVOICE_DISTRIBUTIONS@ORACLEAP APD, ATMOS_AP_DETAIL_STAGE ADS
+   WHERE APD.INVOICE_NUM = ADS.SUPPLIER_INVOICE
+      AND APD.SUPPLIER_NUMBER = ADS.VENDOR_ID
+         AND APD.AMOUNT = ADS.AMOUNT
+      AND APD.GL_DATE = ADS.PRODUCTIONPERIOD
+      AND APD.ERROR_FLAG = 'Y'
+      AND ADS.PROCESS = V_PROCESS
+      AND ADS.LEGAL_ENTITY IN (SELECT DISTINCT BA.SHORTNAME
+                       FROM GROUPNAME GN,
+                             GROUPMEMBER GM,
+                            BUSINESSASSOCIATE BA
+                     WHERE GROUPDEFINITION_ID = 1103
+                            AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                            AND GM.MEMBEROBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                            AND GN.DISPLAYFLAG = 1
+                            AND GN.SHORTNAME = V_ELEMENT);
+
+    V_ORACLE_STEP_ROWCOUNT := SQL%ROWCOUNT;
+
+
+   IF V_ORACLE_STEP_ROWCOUNT > 0 THEN
+
+   --DBMS_OUTPUT.PUT_LINE('Errors'||V_ORACLE_STEP_ROWCOUNT);
+
+    --ROLL BACK DETAIL RECORDS, IF ERRORS WHEN INSERTING INTO ORACLE
+
+       INSERT INTO ATMOS_AP_GL_AUDIT VALUES
+         (SYSDATE,
+         V_USERNAME,
+         V_PROCESS,
+         V_METHOD,
+         V_ELEMENT,
+         'AP');
+
+       V_RETURN_ERROR := 3;
+
+    DBMS_OUTPUT.PUT_LINE(V_RETURN_ERROR);
+
+    SendEmail('AP',V_PROCESS,V_METHOD,V_ELEMENT,V_RETURN_ERROR);
+  --ATMOS_INVALIDATE_TOPLINK_CACHE('STATEMENT',V_SERVLET_RESP);
+
+      RETURN;
+   --CALL EMAIL PROCEDURE
+      --RETURN PROCEDURE
+
+
+    ELSE --NO ERRORS ON INSERT OF DETAILS FOR DIVISION
+
+       INSERT INTO ATMOS.ATAP_INVOICES@ORACLEAP
+       (
+        SUPPLIER_NUMBER,
+        INVOICE_NUM,
+        INVOICE_DATE,
+        GL_DATE,
+        VENDOR_SITE_CODE,
+        SOURCE,
+        INVOICE_AMOUNT,
+        DESCRIPTION,
+        VENDOR_ID,
+        PAYMENT_METHOD_LOOKUP_CODE,
+        ATTRIBUTE_CATEGORY,
+        ATTRIBUTE1,
+        ATTRIBUTE2,
+        ATTRIBUTE3,
+        ATTRIBUTE4,
+        ATTRIBUTE5,
+        ATTRIBUTE6,
+        ATTRIBUTE7,
+        ATTRIBUTE8,
+        ATTRIBUTE9,
+        ATTRIBUTE10,
+        ATTRIBUTE11,
+        ATTRIBUTE12,
+        ATTRIBUTE13,
+        ATTRIBUTE14,
+        ATTRIBUTE15,
+        REFERENCE_0,
+        REFERENCE_1,
+        REFERENCE_2,
+        REFERENCE_3,
+        REFERENCE_4,
+        REFERENCE_5,
+        REFERENCE_6,
+        REFERENCE_7,
+        REFERENCE_8,
+        REFERENCE_9,
+        REFERENCE_10,
+        REFERENCE_11,
+        REFERENCE_12,
+        REFERENCE_13,
+        REFERENCE_14,
+        CREATION_DATE,
+        CREATED_BY,
+        ERROR_FLAG,
+        ERROR_MESSAGE
+       )
+       SELECT VENDOR_ID,
+           SUPPLIER_INVOICE,
+        INVOICE_DATE,
+        ACCOUNTINGPERIOD,
+        VENDOR_SITE_CODE,
+        'ALIGNE-'||LEGAL_ENTITY,
+        STATEMENT_TOTAL,
+        NULL, --DESCRIPTION
+        NULL, --VENDOR_ID
+        PAYMENT_METHOD,
+        'ALIGNE',
+        NULL, --ATTRIBUTE 1
+        NULL, --ATTRIBUTE 2
+        NULL, --ATTRIBUTE 3
+        NULL, --ATTRIBUTE 4
+        FIRST_APPROVER,
+        NULL, --ATTRIBUTE 6
+        PAYMENT_DATE,
+        NULL, --ATTRIBUTE 8
+        NULL, --ATTRIBUTE 9
+        NULL, --ATTRIBUTE 10
+        NULL, --ATTRIBUTE 11
+        NULL, --ATTRIBUTE 11
+        COUNTERPARTY,
+        LEGAL_ENTITY,
+        STMTIDENTIFIER,
+        NULL, --REFERENCE 0
+        NULL, --REFERENCE 1
+        NULL, --REFERENCE 2
+        NULL, --REFERENCE 3
+        NULL, --REFERENCE 4
+        NULL, --REFERENCE 5
+        NULL, --REFERENCE 6
+        NULL, --REFERENCE 7
+        NULL, --REFERENCE 8
+        NULL, --REFERENCE 9
+        NULL, --REFERENCE 10
+        NULL, --REFERENCE 11
+        NULL, --REFERENCE 12
+        NULL, --REFERENCE 13
+        NULL, --REFERENCE 14
+        SYSDATE,
+        V_ORACLE_USER_NAME,--V_USERNAME,
+        NULL,
+        NULL
+       FROM ATMOS_AP_STAGE
+       WHERE PROCESS = V_PROCESS
+       AND LEGAL_ENTITY IN (SELECT DISTINCT BA.SHORTNAME
+                       FROM GROUPNAME GN,
+                             GROUPMEMBER GM,
+                            BUSINESSASSOCIATE BA
+                     WHERE GROUPDEFINITION_ID = 1103
+                            AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                            AND GM.MEMBEROBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                            AND GN.DISPLAYFLAG = 1
+                            AND GN.SHORTNAME = V_ELEMENT)
+  AND ((LEGAL_ENTITY IN (SELECT DISTINCT DESCRIPTION
+                 FROM ATMOS_CUSTOM
+         WHERE APPLICATION = 'EXCLUDE FROM AP INTERFACE'
+         AND RECORD_LEVEL = 'COUNTERPARTY') AND STATEMENT_TOTAL <> 0) OR (LEGAL_ENTITY NOT IN (SELECT DISTINCT DESCRIPTION
+                 FROM ATMOS_CUSTOM
+         WHERE APPLICATION = 'EXCLUDE FROM AP INTERFACE'
+         AND RECORD_LEVEL = 'COUNTERPARTY')));
+
+          INSERT INTO ATMOS_AP_ERRORS
+        SELECT DISTINCT NULL,
+         V_USER_SESSION_ID,
+         APS.LEGAL_ENTITY,
+         APS.SUPPLIER_INVOICE,
+         APS.STMTIDENTIFIER,
+         APS.STATEMENT_ID,
+         API.ERROR_MESSAGE,
+         V_PROCESS,
+         SYSDATE
+        FROM ATMOS.ATAP_INVOICES@ORACLEAP API, ATMOS_AP_STAGE APS
+        WHERE API.INVOICE_NUM = APS.SUPPLIER_INVOICE
+          AND API.SUPPLIER_NUMBER = APS.VENDOR_ID
+             AND API.INVOICE_AMOUNT = APS.STATEMENT_TOTAL
+          AND API.GL_DATE = APS.ACCOUNTINGPERIOD
+          AND API.ERROR_FLAG = 'Y'
+        AND APS.PROCESS = V_PROCESS
+        AND APS.LEGAL_ENTITY IN (SELECT DISTINCT BA.SHORTNAME
+                        FROM GROUPNAME GN,
+                              GROUPMEMBER GM,
+                             BUSINESSASSOCIATE BA
+                      WHERE GROUPDEFINITION_ID = 1103
+                             AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                             AND GM.MEMBEROBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                             AND GN.DISPLAYFLAG = 1
+                             AND GN.SHORTNAME = V_ELEMENT);
+
+     V_ORACLE_STEP_II_ROWCOUNT := SQL%ROWCOUNT;
+
+
+       IF V_ORACLE_STEP_II_ROWCOUNT > 0 THEN  --ERROR ON INSERT HEADER FOR DIVISION
+
+
+   -- DBMS_OUTPUT.PUT_LINE('Errors'||V_ORACLE_STEP_II_ROWCOUNT);
+
+         INSERT INTO ATMOS_AP_GL_AUDIT VALUES
+        (SYSDATE,
+        V_USERNAME,
+        V_PROCESS,
+        V_METHOD,
+        V_ELEMENT,
+        'AP');
+
+      V_RETURN_ERROR := 3;
+
+    DBMS_OUTPUT.PUT_LINE(V_RETURN_ERROR);
+
+   SendEmail('AP',V_PROCESS,V_METHOD,V_ELEMENT,V_RETURN_ERROR);
+    --ATMOS_INVALIDATE_TOPLINK_CACHE('STATEMENT',V_SERVLET_RESP);
+     RETURN;
+
+   --CALL EMAIL PROCEDURE
+      --RETURN PROCEDURE
+
+      ELSE -- IF NO INSERT ERRORS
+         --INSERT RECORDS INTO BACK UP TABLE
+
+      INSERT INTO ATMOS_AP_DETAIL_STAGE_BKUP
+      SELECT *
+      FROM ATMOS_AP_DETAIL_STAGE
+      WHERE PROCESS = V_PROCESS
+          AND LEGAL_ENTITY IN (SELECT DISTINCT BA.SHORTNAME
+                           FROM GROUPNAME GN,
+                                 GROUPMEMBER GM,
+                                BUSINESSASSOCIATE BA
+                         WHERE GROUPDEFINITION_ID = 1103
+                                AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                                AND GM.MEMBEROBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                                AND GN.DISPLAYFLAG = 1
+                                AND GN.SHORTNAME = V_ELEMENT);
+
+      INSERT INTO ATMOS_AP_STAGE_BKUP
+      SELECT *
+      FROM ATMOS_AP_STAGE
+      WHERE PROCESS = V_PROCESS
+          AND LEGAL_ENTITY IN (SELECT DISTINCT BA.SHORTNAME
+                           FROM GROUPNAME GN,
+                                 GROUPMEMBER GM,
+                                BUSINESSASSOCIATE BA
+                         WHERE GROUPDEFINITION_ID = 1103
+                                AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                                AND GM.MEMBEROBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                                AND GN.DISPLAYFLAG = 1
+                                AND GN.SHORTNAME = V_ELEMENT);
+
+--RTC1
+      UPDATE CHARGE C
+      SET POSTEDDATE = SYSDATE,
+   LASTUPDATEUSER = (SELECT MAX(U.ASPUSER_ID)
+           FROM BUSINESSASSOCIATE BA,
+                     SECUREDOBJECTRIGHT SOR,
+                    aspuser U,
+           IDP.CSUSER CU, --CRD.CSUSER CU,
+               IDP.CSLOGIN CLOG, 	--CRD.CSLOGIN CLOG,
+     CRD.ALIGNEUSER AU,	       
+      CRD.USERGROUPUSER UGU
+              WHERE SOR.OWNEROBJECTTYPE = -206
+                       AND SOR.SECUREDOBJECTTYPE = -201
+                      AND SOR.SECUREDOBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                      AND SOR.OWNEROBJECTID =U.ASPUSER_ID
+                      AND U.ACTIVEFLAG = 1
+          AND BA.DISPLAYFLAG = 1
+                      AND BA.BUSINESSASSOCIATEHEADER_ID = ACCOUNTINGCOMPANY
+             AND CU.EXTERNALID = V_USERNAME --USERNAMR PARAMETER ---***********
+             AND CU.ID = CLOG.CSUSERID
+
+            AND CLOG.LOGINNAME = AU.LOGINNAME             --AND CLOG.LOGINNAME = U.USERID
+	    AND AU.LOGINNAME = U.USERID --new 
+
+    AND UGU.CSUSER_ID = AU.ALIGNEUSERID	--AND UGU.CSUSER_ID = CLOG.CSUSERID
+    AND UGU.USERGROUP_ID = 1030)
+      WHERE C.STATEMENTID IN (SELECT STATEMENT_ID
+         FROM ATMOS_AP_DETAIL_STAGE
+          WHERE PROCESS = V_PROCESS
+       AND LEGAL_ENTITY IN (SELECT DISTINCT BA.SHORTNAME
+                       FROM GROUPNAME GN,
+                             GROUPMEMBER GM,
+                            BUSINESSASSOCIATE BA
+                     WHERE GROUPDEFINITION_ID = 1103
+                            AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                            AND GM.MEMBEROBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                            AND GN.DISPLAYFLAG = 1
+                            AND GN.SHORTNAME = V_ELEMENT));
+
+        SELECT COUNT(*)
+    INTO V_ERROR_RECORDS
+    FROM ATMOS_AP_ERRORS AAE
+      WHERE PROCESS = 'F'
+      AND AAE.LEGAL_ENTITY IN (SELECT DISTINCT BA.SHORTNAME
+                      FROM GROUPNAME GN,
+                               GROUPMEMBER GM,
+                             BUSINESSASSOCIATE BA
+                     WHERE GROUPDEFINITION_ID = 1103
+                             AND GN.GROUPNAME_ID = GM.GROUPNAME_ID
+                             AND GM.MEMBEROBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                          AND GN.DISPLAYFLAG = 1
+                          AND GN.SHORTNAME = V_ELEMENT);
+
+     IF V_ERROR_RECORDS > 0 THEN
+        V_RETURN_ERROR := 1;
+     ELSE
+         V_RETURN_ERROR := 0;
+     END IF;
+
+
+           END IF;
+       END IF;
+
+  ELSIF V_METHOD = 'A' THEN --FOR FINAL PROCESS
+
+     INSERT INTO ATMOS.ATAP_INVOICE_DISTRIBUTIONS@ORACLEAP
+           (SUPPLIER_NUMBER,
+      INVOICE_NUM,
+      AMOUNT,
+      STAT_AMOUNT,
+      DESCRIPTION,
+      DR_COMPANY,
+      DR_COST_CENTER,
+      DR_ACCOUNT,
+      DR_SUB_ACCOUNT,
+      DR_SERVICE_AREA,
+      CREATION_DATE,
+      INVOICE_ID,
+      DIST_CODE_COMBINATION_ID,
+      GL_DATE,
+      ATTRIBUTE_CATEGORY,
+      ATTRIBUTE1,
+      ATTRIBUTE2,
+      ATTRIBUTE3,
+      ATTRIBUTE4,
+      ATTRIBUTE5,
+      ATTRIBUTE6,
+      ATTRIBUTE7,
+      ATTRIBUTE8,
+      ATTRIBUTE9,
+      ATTRIBUTE10,
+      ATTRIBUTE11,
+      ATTRIBUTE12,
+      ATTRIBUTE13,
+      ATTRIBUTE14,
+      ATTRIBUTE15,
+      ERROR_FLAG,
+      ERROR_MESSAGE,
+      LINE_NUMBER,
+      PROJECT_NUMBER,
+      TASK_NUMBER,
+      EXPENDITURE_TYPE,
+      EXPENDITURE_ITEM_DATE,
+      EXPENDITURE_COST_CENTER)
+   SELECT ADS.VENDOR_ID,
+       ADS.SUPPLIER_INVOICE,
+       ADS.AMOUNT,
+       NULL, --STAT AMOUNT
+       NULL, --DESCRIPTION
+       ADS.DR_COMPANY,
+       ADS.DR_COST_CENTER,
+       ADS.DR_ACCOUNT,
+       ADS.DR_SUB_ACCOUNT,
+       ADS.DR_SERVICE_AREA,
+       SYSDATE,
+       NULL, --INVOICE_ID
+       NULL, --DIST_CODE_COMBINATION_ID
+       ADS.ACCOUNTINGPERIOD,
+       'ALIGNE', --ATTRIBUTE CATEGORY
+       NULL, --ATTRIBUTE 1
+       NULL, --ATTRIBUTE 2
+       NULL, --ATTRIBUTE 3
+       NULL, --ATTRIBUTE 4
+       NULL, --ATTRIBUTE 5
+       NULL, --ATTRIBUTE 6
+       ADS.POINT,
+       ADS.POINT_NUMBER,
+       ADS.CONTRACT,
+       ADS.DEAL,
+       ADS.PRODUCTIONPERIOD,
+       ADS.MMBTU,
+       ADS.PRICE,
+       NULL, --ATTRIBUTE 14
+       NULL, --ATTRIBUTE 15
+       NULL, --ERROR FLAG
+       NULL, --ERROR_MESSAGE
+       NULL, --LINE_NUMBER
+       NULL, --PROJECT NUMBER
+       NULL, --TASK NUMBER
+       NULL,
+       NULL,
+       NULL
+
+   FROM ATMOS_AP_DETAIL_STAGE ADS, ATMOS_AP_STAGE AAS
+   WHERE ADS.PROCESS = V_PROCESS
+   AND ADS.LEGAL_ENTITY <> 'GS-MdTx'
+   AND ADS.STMTIDENTIFIER = AAS.STMTIDENTIFIER
+   AND ((AAS.LEGAL_ENTITY IN (SELECT DISTINCT DESCRIPTION
+                 FROM ATMOS_CUSTOM
+         WHERE APPLICATION = 'EXCLUDE FROM AP INTERFACE'
+         AND RECORD_LEVEL = 'COUNTERPARTY') AND AAS.STATEMENT_TOTAL <> 0) OR (AAS.LEGAL_ENTITY NOT IN (SELECT DISTINCT DESCRIPTION
+                  FROM ATMOS_CUSTOM
+         WHERE APPLICATION = 'EXCLUDE FROM AP INTERFACE'
+         AND RECORD_LEVEL = 'COUNTERPARTY')));
+
+
+   INSERT INTO ATMOS_AP_ERRORS
+   SELECT DISTINCT NULL,
+       V_USER_SESSION_ID,
+       ADS.LEGAL_ENTITY,    ---HOW TO MAKE SURE YOU ONLY INCLUDED THE NEW RECORDS
+       ADS.SUPPLIER_INVOICE,
+       ADS.STMTIDENTIFIER,
+       ADS.STATEMENT_ID,
+       APD.ERROR_MESSAGE,
+       V_PROCESS,
+       SYSDATE
+   FROM ATMOS.ATAP_INVOICE_DISTRIBUTIONS@ORACLEAP APD, ATMOS_AP_DETAIL_STAGE ADS
+   WHERE APD.INVOICE_NUM = ADS.SUPPLIER_INVOICE
+      AND APD.SUPPLIER_NUMBER = ADS.VENDOR_ID
+         AND APD.AMOUNT = ADS.AMOUNT
+      AND APD.GL_DATE = ADS.ACCOUNTINGPERIOD
+      AND APD.ERROR_FLAG = 'Y'
+      AND ADS.PROCESS = V_PROCESS
+      AND ADS.LEGAL_ENTITY <> 'GS-MdTx';
+
+    V_ORACLE_STEP_ROWCOUNT := SQL%ROWCOUNT;
+
+
+    IF V_ORACLE_STEP_ROWCOUNT > 0 THEN
+
+    --ROLL BACK DETAIL RECORDS, IF ERRORS WHEN INSERTING INTO ORACLE
+
+     INSERT INTO ATMOS_AP_GL_AUDIT VALUES
+      (SYSDATE,
+      V_USERNAME,
+      V_PROCESS,
+      V_METHOD,
+      V_ELEMENT,
+      'AP');
+
+    V_RETURN_ERROR := 3;
+
+ SendEmail('AP',V_PROCESS,V_METHOD,V_ELEMENT,V_RETURN_ERROR);
+ --ATMOS_INVALIDATE_TOPLINK_CACHE('STATEMENT',V_SERVLET_RESP);
+
+   RETURN;
+
+      --CALL EMAIL PROCEDURE
+      --RETURN PROCEDURE
+
+
+    ELSE --NO ERRORS ON INSERT OF DETAILS FOR DIVISION
+
+        INSERT INTO ATMOS.ATAP_INVOICES@ORACLEAP
+       (
+        SUPPLIER_NUMBER,
+        INVOICE_NUM,
+        INVOICE_DATE,
+        GL_DATE,
+        VENDOR_SITE_CODE,
+        SOURCE,
+        INVOICE_AMOUNT,
+        DESCRIPTION,
+        VENDOR_ID,
+        PAYMENT_METHOD_LOOKUP_CODE,
+        ATTRIBUTE_CATEGORY,
+        ATTRIBUTE1,
+        ATTRIBUTE2,
+        ATTRIBUTE3,
+        ATTRIBUTE4,
+        ATTRIBUTE5,
+        ATTRIBUTE6,
+        ATTRIBUTE7,
+        ATTRIBUTE8,
+        ATTRIBUTE9,
+        ATTRIBUTE10,
+        ATTRIBUTE11,
+        ATTRIBUTE12,
+        ATTRIBUTE13,
+        ATTRIBUTE14,
+        ATTRIBUTE15,
+        REFERENCE_0,
+        REFERENCE_1,
+        REFERENCE_2,
+        REFERENCE_3,
+        REFERENCE_4,
+        REFERENCE_5,
+        REFERENCE_6,
+        REFERENCE_7,
+        REFERENCE_8,
+        REFERENCE_9,
+        REFERENCE_10,
+        REFERENCE_11,
+        REFERENCE_12,
+        REFERENCE_13,
+        REFERENCE_14,
+        CREATION_DATE,
+        CREATED_BY,
+        ERROR_FLAG,
+        ERROR_MESSAGE
+       )
+       SELECT VENDOR_ID,
+           SUPPLIER_INVOICE,
+        INVOICE_DATE,
+        ACCOUNTINGPERIOD,
+        VENDOR_SITE_CODE,
+        'ALIGNE-'||LEGAL_ENTITY,
+        STATEMENT_TOTAL,
+        NULL, --DESCRIPTION
+        NULL, --VENDOR_ID
+        PAYMENT_METHOD,
+        'ALIGNE',
+        NULL, --ATTRIBUTE 1
+        NULL, --ATTRIBUTE 2
+        NULL, --ATTRIBUTE 3
+        NULL, --ATTRIBUTE 4
+        FIRST_APPROVER,
+        NULL, --ATTRIBUTE 6
+        PAYMENT_DATE,
+        NULL, --ATTRIBUTE 8
+        NULL, --ATTRIBUTE 9
+        NULL, --ATTRIBUTE 10
+        NULL, --ATTRIBUTE 11
+        NULL, --ATTRIBUTE 11
+        COUNTERPARTY,
+        LEGAL_ENTITY,
+        STMTIDENTIFIER,
+        NULL, --REFERENCE 0
+        NULL, --REFERENCE 1
+        NULL, --REFERENCE 2
+        NULL, --REFERENCE 3
+        NULL, --REFERENCE 4
+        NULL, --REFERENCE 5
+        NULL, --REFERENCE 6
+        NULL, --REFERENCE 7
+        NULL, --REFERENCE 8
+        NULL, --REFERENCE 9
+        NULL, --REFERENCE 10
+        NULL, --REFERENCE 11
+        NULL, --REFERENCE 12
+        NULL, --REFERENCE 13
+        NULL, --REFERENCE 14
+        SYSDATE,
+        V_ORACLE_USER_NAME,--V_USERNAME,
+        NULL,
+        NULL
+        FROM ATMOS_AP_STAGE
+       WHERE PROCESS = V_PROCESS
+       AND LEGAL_ENTITY <> 'GS-MdTx'
+    AND ((LEGAL_ENTITY IN (SELECT DISTINCT DESCRIPTION
+                 FROM ATMOS_CUSTOM
+         WHERE APPLICATION = 'EXCLUDE FROM AP INTERFACE'
+         AND RECORD_LEVEL = 'COUNTERPARTY') AND STATEMENT_TOTAL <> 0) OR (LEGAL_ENTITY NOT IN (SELECT DISTINCT DESCRIPTION
+                 FROM ATMOS_CUSTOM
+         WHERE APPLICATION = 'EXCLUDE FROM AP INTERFACE'
+         AND RECORD_LEVEL = 'COUNTERPARTY')));
+
+
+          INSERT INTO ATMOS_AP_ERRORS
+        SELECT DISTINCT NULL,
+         V_USER_SESSION_ID,
+         APS.LEGAL_ENTITY,
+         APS.SUPPLIER_INVOICE,
+         APS.STMTIDENTIFIER,
+         APS.STATEMENT_ID,
+         API.ERROR_MESSAGE,
+         V_PROCESS,
+         SYSDATE
+        FROM ATMOS.ATAP_INVOICES@ORACLEAP API, ATMOS_AP_STAGE APS
+        WHERE API.INVOICE_NUM = APS.SUPPLIER_INVOICE
+          AND API.SUPPLIER_NUMBER = APS.VENDOR_ID
+             AND API.INVOICE_AMOUNT = APS.STATEMENT_TOTAL
+          AND API.GL_DATE = APS.ACCOUNTINGPERIOD
+          AND API.ERROR_FLAG = 'Y'
+        AND APS.PROCESS = V_PROCESS
+        AND APS.LEGAL_ENTITY <> 'GS-MdTx';
+
+     V_ORACLE_STEP_II_ROWCOUNT := SQL%ROWCOUNT;
+
+
+       IF V_ORACLE_STEP_II_ROWCOUNT > 0 THEN  --ERROR ON INSERT HEADER FOR DIVISION      
+
+
+        INSERT INTO ATMOS_AP_GL_AUDIT VALUES
+      (SYSDATE,
+      V_USERNAME,
+      V_PROCESS,
+      V_METHOD,
+      V_ELEMENT,
+      'AP');
+
+    V_RETURN_ERROR := 3;
+
+ SendEmail('AP',V_PROCESS,V_METHOD,V_ELEMENT,V_RETURN_ERROR);
+ --ATMOS_INVALIDATE_TOPLINK_CACHE('STATEMENT',V_SERVLET_RESP);
+
+   RETURN;
+
+      --CALL EMAIL PROCEDURE
+      --RETURN PROCEDURE
+
+      ELSE -- IF NO INSERT ERRORS
+         --INSERT RECORDS INTO BACK UP TABLE
+
+      INSERT INTO ATMOS_AP_DETAIL_STAGE_BKUP
+      SELECT *
+      FROM ATMOS_AP_DETAIL_STAGE
+      WHERE PROCESS = V_PROCESS
+          AND LEGAL_ENTITY <> 'GS-MdTx';
+
+      INSERT INTO ATMOS_AP_STAGE_BKUP
+      SELECT *
+      FROM ATMOS_AP_STAGE
+      WHERE PROCESS = V_PROCESS
+          AND LEGAL_ENTITY <> 'GS-MdTx';
+
+--RTC1
+      UPDATE CHARGE C
+      SET POSTEDDATE = SYSDATE,
+   LASTUPDATEUSER = (SELECT MAX(U.ASPUSER_ID)
+           FROM BUSINESSASSOCIATE BA,
+                     SECUREDOBJECTRIGHT SOR,
+                    aspuser U,
+           IDP.CSUSER CU, --CRD.CSUSER CU,
+               IDP.CSLOGIN CLOG, 	--CRD.CSLOGIN CLOG,
+     CRD.ALIGNEUSER AU,	       
+      CRD.USERGROUPUSER UGU
+              WHERE SOR.OWNEROBJECTTYPE = -206
+                       AND SOR.SECUREDOBJECTTYPE = -201
+                      AND SOR.SECUREDOBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                      AND SOR.OWNEROBJECTID =U.ASPUSER_ID
+                      AND U.ACTIVEFLAG = 1
+          AND BA.DISPLAYFLAG = 1
+                      AND BA.BUSINESSASSOCIATEHEADER_ID = ACCOUNTINGCOMPANY
+             AND CU.EXTERNALID = V_USERNAME --USERNAMR PARAMETER ---***********
+             AND CU.ID = CLOG.CSUSERID
+
+            AND CLOG.LOGINNAME = AU.LOGINNAME             --AND CLOG.LOGINNAME = U.USERID
+	    AND AU.LOGINNAME = U.USERID --new 
+    AND UGU.CSUSER_ID = AU.ALIGNEUSERID	--AND UGU.CSUSER_ID = CLOG.CSUSERID
+    AND UGU.USERGROUP_ID = 1030)
+      WHERE C.STATEMENTID IN (SELECT DISTINCT STATEMENT_ID
+         FROM ATMOS_AP_DETAIL_STAGE
+          WHERE PROCESS = V_PROCESS
+       AND LEGAL_ENTITY <> 'GS-MdTx');
+
+     SELECT COUNT(*)
+      INTO V_ERROR_RECORDS
+      FROM ATMOS_AP_ERRORS AAE
+      WHERE PROCESS = 'F'
+         AND AAE.LEGAL_ENTITY <> 'GS-MdTx';
+
+      IF V_ERROR_RECORDS > 0 THEN
+         V_RETURN_ERROR := 1;
+      ELSE
+          V_RETURN_ERROR := 0;
+      END IF;
+
+     END IF;
+     END IF;
+
+  ELSE
+
+      INSERT INTO ATMOS.ATAP_INVOICE_DISTRIBUTIONS@ORACLEAP
+            (SUPPLIER_NUMBER,
+      INVOICE_NUM,
+      AMOUNT,
+      STAT_AMOUNT,
+      DESCRIPTION,
+      DR_COMPANY,
+      DR_COST_CENTER,
+      DR_ACCOUNT,
+      DR_SUB_ACCOUNT,
+      DR_SERVICE_AREA,
+      CREATION_DATE,
+      INVOICE_ID,
+      DIST_CODE_COMBINATION_ID,
+      GL_DATE,
+      ATTRIBUTE_CATEGORY,
+      ATTRIBUTE1,
+      ATTRIBUTE2,
+      ATTRIBUTE3,
+      ATTRIBUTE4,
+      ATTRIBUTE5,
+      ATTRIBUTE6,
+      ATTRIBUTE7,
+      ATTRIBUTE8,
+      ATTRIBUTE9,
+      ATTRIBUTE10,
+      ATTRIBUTE11,
+      ATTRIBUTE12,
+      ATTRIBUTE13,
+      ATTRIBUTE14,
+      ATTRIBUTE15,
+      ERROR_FLAG,
+      ERROR_MESSAGE,
+      LINE_NUMBER,
+      PROJECT_NUMBER,
+      TASK_NUMBER,
+      EXPENDITURE_TYPE,
+      EXPENDITURE_ITEM_DATE,
+      EXPENDITURE_COST_CENTER)
+      SELECT ADS.VENDOR_ID,
+       ADS.SUPPLIER_INVOICE,
+       ADS.AMOUNT,
+       NULL, --STAT AMOUNT
+       NULL, --DESCRIPTION
+       ADS.DR_COMPANY,
+       ADS.DR_COST_CENTER,
+       ADS.DR_ACCOUNT,
+       ADS.DR_SUB_ACCOUNT,
+       ADS.DR_SERVICE_AREA,
+       SYSDATE,
+       NULL, --INVOICE_ID
+       NULL, --DIST_CODE_COMBINATION_ID
+       ADS.ACCOUNTINGPERIOD,
+       'ALIGNE', --ATTRIBUTE CATEGORY
+       NULL, --ATTRIBUTE 1
+       NULL, --ATTRIBUTE 2
+       NULL, --ATTRIBUTE 3
+       NULL, --ATTRIBUTE 4
+       NULL, --ATTRIBUTE 5
+       NULL, --ATTRIBUTE 6
+       ADS.POINT,
+       ADS.POINT_NUMBER,
+       ADS.CONTRACT,
+       ADS.DEAL,
+       ADS.PRODUCTIONPERIOD,
+       ADS.MMBTU,
+       ADS.PRICE,
+       NULL, --ATTRIBUTE 14
+       NULL, --ATTRIBUTE 15
+       NULL, --ERROR FLAG
+       NULL, --ERROR_MESSAGE
+       NULL, --LINE_NUMBER
+       NULL, --PROJECT NUMBER
+       NULL,  --TASK NUMBER
+       NULL,
+       NULL,
+       NULL
+   FROM ATMOS_AP_DETAIL_STAGE ADS, ATMOS_AP_STAGE  AAS
+   WHERE ADS.PROCESS = V_PROCESS
+   AND ADS.LEGAL_ENTITY = V_ELEMENT
+   AND ADS.STMTIDENTIFIER = AAS.STMTIDENTIFIER
+   AND ((AAS.LEGAL_ENTITY IN (SELECT DISTINCT DESCRIPTION
+                 FROM ATMOS_CUSTOM
+         WHERE APPLICATION = 'EXCLUDE FROM AP INTERFACE'
+         AND RECORD_LEVEL = 'COUNTERPARTY') AND AAS.STATEMENT_TOTAL <> 0) OR (AAS.LEGAL_ENTITY NOT IN (SELECT DISTINCT DESCRIPTION
+                  FROM ATMOS_CUSTOM
+         WHERE APPLICATION = 'EXCLUDE FROM AP INTERFACE'
+         AND RECORD_LEVEL = 'COUNTERPARTY')));
+
+
+   INSERT INTO ATMOS_AP_ERRORS
+   SELECT NULL,
+       V_USER_SESSION_ID,
+       ADS.LEGAL_ENTITY,    ---HOW TO MAKE SURE YOU ONLY INCLUDED THE NEW RECORDS
+       ADS.SUPPLIER_INVOICE,
+       ADS.STMTIDENTIFIER,
+       ADS.STATEMENT_ID,
+       APD.ERROR_MESSAGE,
+       V_PROCESS,
+       SYSDATE
+   FROM ATMOS.ATAP_INVOICE_DISTRIBUTIONS@ORACLEAP APD, ATMOS_AP_DETAIL_STAGE ADS
+   WHERE APD.INVOICE_NUM = ADS.SUPPLIER_INVOICE
+      AND APD.SUPPLIER_NUMBER = ADS.VENDOR_ID
+         AND APD.AMOUNT = ADS.AMOUNT
+      AND APD.GL_DATE = ADS.ACCOUNTINGPERIOD
+      AND APD.ERROR_FLAG = 'Y'
+      AND ADS.PROCESS = V_PROCESS
+      AND ADS.LEGAL_ENTITY = V_ELEMENT;
+
+    V_ORACLE_STEP_ROWCOUNT := SQL%ROWCOUNT;
+
+
+    IF V_ORACLE_STEP_ROWCOUNT > 0 THEN
+
+    --ROLL BACK DETAIL RECORDS, IF ERRORS WHEN INSERTING INTO ORACLE     
+
+         INSERT INTO ATMOS_AP_GL_AUDIT VALUES
+      (SYSDATE,
+      V_USERNAME,
+      V_PROCESS,
+      V_METHOD,
+      V_ELEMENT,
+      'AP');
+
+    V_RETURN_ERROR := 3;
+
+ SendEmail('AP',V_PROCESS,V_METHOD,V_ELEMENT,V_RETURN_ERROR);
+ --ATMOS_INVALIDATE_TOPLINK_CACHE('STATEMENT',V_SERVLET_RESP);
+   RETURN;
+
+      --CALL EMAIL PROCEDURE
+      --RETURN PROCEDURE
+
+    ELSE --NO ERRORS ON INSERT OF DETAILS FOR DIVISION
+
+       INSERT INTO ATMOS.ATAP_INVOICES@ORACLEAP
+       (
+        SUPPLIER_NUMBER,
+        INVOICE_NUM,
+        INVOICE_DATE,
+        GL_DATE,
+        VENDOR_SITE_CODE,
+        SOURCE,
+        INVOICE_AMOUNT,
+        DESCRIPTION,
+        VENDOR_ID,
+        PAYMENT_METHOD_LOOKUP_CODE,
+        ATTRIBUTE_CATEGORY,
+        ATTRIBUTE1,
+        ATTRIBUTE2,
+        ATTRIBUTE3,
+        ATTRIBUTE4,
+        ATTRIBUTE5,
+        ATTRIBUTE6,
+        ATTRIBUTE7,
+        ATTRIBUTE8,
+        ATTRIBUTE9,
+        ATTRIBUTE10,
+        ATTRIBUTE11,
+        ATTRIBUTE12,
+        ATTRIBUTE13,
+        ATTRIBUTE14,
+        ATTRIBUTE15,
+        REFERENCE_0,
+        REFERENCE_1,
+        REFERENCE_2,
+        REFERENCE_3,
+        REFERENCE_4,
+        REFERENCE_5,
+        REFERENCE_6,
+        REFERENCE_7,
+        REFERENCE_8,
+        REFERENCE_9,
+        REFERENCE_10,
+        REFERENCE_11,
+        REFERENCE_12,
+        REFERENCE_13,
+        REFERENCE_14,
+        CREATION_DATE,
+        CREATED_BY,
+        ERROR_FLAG,
+        ERROR_MESSAGE
+       )
+       SELECT VENDOR_ID,
+           SUPPLIER_INVOICE,
+        INVOICE_DATE,
+        ACCOUNTINGPERIOD,
+        VENDOR_SITE_CODE,
+       'ALIGNE-'||LEGAL_ENTITY,
+        STATEMENT_TOTAL,
+        NULL, --DESCRIPTION
+        NULL, --VENDOR_ID
+        PAYMENT_METHOD,
+        'ALIGNE',
+        NULL, --ATTRIBUTE 1
+        NULL, --ATTRIBUTE 2
+        NULL, --ATTRIBUTE 3
+        NULL, --ATTRIBUTE 4
+        FIRST_APPROVER,
+        NULL, --ATTRIBUTE 6
+        PAYMENT_DATE,
+        NULL, --ATTRIBUTE 8
+        NULL, --ATTRIBUTE 9
+        NULL, --ATTRIBUTE 10
+        NULL, --ATTRIBUTE 11
+        NULL, --ATTRIBUTE 11
+        COUNTERPARTY,
+        LEGAL_ENTITY,
+        STMTIDENTIFIER,
+        NULL, --REFERENCE 0
+        NULL, --REFERENCE 1
+        NULL, --REFERENCE 2
+        NULL, --REFERENCE 3
+        NULL, --REFERENCE 4
+        NULL, --REFERENCE 5
+        NULL, --REFERENCE 6
+        NULL, --REFERENCE 7
+        NULL, --REFERENCE 8
+        NULL, --REFERENCE 9
+        NULL, --REFERENCE 10
+        NULL, --REFERENCE 11
+        NULL, --REFERENCE 12
+        NULL, --REFERENCE 13
+        NULL, --REFERENCE 14
+        SYSDATE,
+        V_ORACLE_USER_NAME,--V_USERNAME,--ORACLE USER NAME
+        NULL,
+        NULL
+         FROM ATMOS_AP_STAGE
+       WHERE PROCESS = V_PROCESS
+       AND LEGAL_ENTITY = V_ELEMENT
+    AND ((LEGAL_ENTITY IN (SELECT DISTINCT DESCRIPTION
+                 FROM ATMOS_CUSTOM
+         WHERE APPLICATION = 'EXCLUDE FROM AP INTERFACE'
+         AND RECORD_LEVEL = 'COUNTERPARTY') AND STATEMENT_TOTAL <> 0) OR (LEGAL_ENTITY NOT IN (SELECT DISTINCT DESCRIPTION
+                 FROM ATMOS_CUSTOM
+         WHERE APPLICATION = 'EXCLUDE FROM AP INTERFACE'
+         AND RECORD_LEVEL = 'COUNTERPARTY')));
+
+          INSERT INTO ATMOS_AP_ERRORS
+        SELECT DISTINCT NULL,
+         V_USER_SESSION_ID,
+         APS.LEGAL_ENTITY,
+         APS.SUPPLIER_INVOICE,
+         APS.STMTIDENTIFIER,
+         APS.STATEMENT_ID,
+         API.ERROR_MESSAGE,
+         V_PROCESS,
+         SYSDATE
+        FROM ATMOS.ATAP_INVOICES@ORACLEAP API, ATMOS_AP_STAGE APS
+        WHERE API.INVOICE_NUM = APS.SUPPLIER_INVOICE
+          AND API.SUPPLIER_NUMBER = APS.VENDOR_ID
+             AND API.INVOICE_AMOUNT = APS.STATEMENT_TOTAL
+          AND API.GL_DATE = APS.ACCOUNTINGPERIOD
+          AND API.ERROR_FLAG = 'Y'
+        AND APS.PROCESS = V_PROCESS
+        AND APS.LEGAL_ENTITY = V_ELEMENT;
+
+     V_ORACLE_STEP_II_ROWCOUNT := SQL%ROWCOUNT;
+
+
+       IF V_ORACLE_STEP_II_ROWCOUNT > 0 THEN  --ERROR ON INSERT HEADER FOR DIVISION      
+
+        INSERT INTO ATMOS_AP_GL_AUDIT VALUES
+      (SYSDATE,
+      V_USERNAME,
+      V_PROCESS,
+      V_METHOD,
+      V_ELEMENT,
+      'AP');
+
+    V_RETURN_ERROR := 3;
+
+ SendEmail('AP',V_PROCESS,V_METHOD,V_ELEMENT,V_RETURN_ERROR);
+ --ATMOS_INVALIDATE_TOPLINK_CACHE('STATEMENT',V_SERVLET_RESP);
+   RETURN;
+
+      ELSE -- IF NO INSERT ERRORS
+         --INSERT RECORDS INTO BACK UP TABLE
+
+      INSERT INTO ATMOS_AP_DETAIL_STAGE_BKUP
+      SELECT *
+      FROM ATMOS_AP_DETAIL_STAGE
+      WHERE PROCESS = V_PROCESS
+          AND LEGAL_ENTITY = V_ELEMENT;
+
+      INSERT INTO ATMOS_AP_STAGE_BKUP
+      SELECT *
+      FROM ATMOS_AP_STAGE
+      WHERE PROCESS = V_PROCESS
+          AND LEGAL_ENTITY = V_ELEMENT;
+
+--RTC1
+      UPDATE CHARGE C
+      SET POSTEDDATE = SYSDATE,
+   LASTUPDATEUSER = (SELECT MAX(U.ASPUSER_ID)
+           FROM BUSINESSASSOCIATE BA,
+                     SECUREDOBJECTRIGHT SOR,
+                    aspuser U,
+           IDP.CSUSER CU, --CRD.CSUSER CU,
+               IDP.CSLOGIN CLOG, 	--CRD.CSLOGIN CLOG,
+     CRD.ALIGNEUSER AU,	       
+      CRD.USERGROUPUSER UGU
+              WHERE SOR.OWNEROBJECTTYPE = -206
+                       AND SOR.SECUREDOBJECTTYPE = -201
+                      AND SOR.SECUREDOBJECTID = BA.BUSINESSASSOCIATEHEADER_ID
+                      AND SOR.OWNEROBJECTID =U.ASPUSER_ID
+                      AND U.ACTIVEFLAG = 1
+          AND BA.DISPLAYFLAG = 1
+                      AND BA.BUSINESSASSOCIATEHEADER_ID = ACCOUNTINGCOMPANY
+             AND CU.EXTERNALID = V_USERNAME --USERNAMR PARAMETER ---***********
+             AND CU.ID = CLOG.CSUSERID
+
+            AND CLOG.LOGINNAME = AU.LOGINNAME             --AND CLOG.LOGINNAME = U.USERID
+	    AND AU.LOGINNAME = U.USERID --new 
+
+    AND UGU.CSUSER_ID = AU.ALIGNEUSERID	--AND UGU.CSUSER_ID = CLOG.CSUSERID
+    AND UGU.USERGROUP_ID = 1030)
+      WHERE C.STATEMENTID IN (SELECT DISTINCT STATEMENT_ID
+         FROM ATMOS_AP_DETAIL_STAGE
+          WHERE PROCESS = V_PROCESS
+       AND LEGAL_ENTITY = V_ELEMENT);
+
+    SELECT COUNT(*)
+      INTO V_ERROR_RECORDS
+      FROM ATMOS_AP_ERRORS AAE
+      WHERE PROCESS = 'F'
+         AND AAE.LEGAL_ENTITY = V_ELEMENT;
+
+
+      IF V_ERROR_RECORDS > 0 THEN               
+         V_RETURN_ERROR := 1;
+      ELSE
+          V_RETURN_ERROR := 0;
+      END IF;
+
+     END IF;
+     END IF;
+   END IF;
+   END IF;
+
+  INSERT INTO ATMOS_AP_GL_AUDIT VALUES
+      (SYSDATE,
+      V_USERNAME,
+      V_PROCESS,
+      V_METHOD,
+      V_ELEMENT,
+      'AP');
+ ------------------------------------------------------------------------------------------
+    DBMS_OUTPUT.PUT_LINE('VALUES ' ||V_RETURN_ERROR);
+SendEmail('AP',V_PROCESS,V_METHOD,V_ELEMENT,V_RETURN_ERROR);
+--ATMOS_INVALIDATE_TOPLINK_CACHE('STATEMENT',V_SERVLET_RESP);
+--ATMOS_INVALIDATE_TOPLINK_CACHE('CHARGE',V_SERVLET_RESP);
+--COMMIT;
+
+END ATMOS_SP_SENDALNTOAP;
